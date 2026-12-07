@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pixels = runner::Pixels {
         size,
         position: pos,
+        ..Default::default()
     };
     let report = Rc::new(RefCell::new(None));
     let out = report.clone();

@@ -1,6 +1,8 @@
 //! ReplayRack library crate. `main.rs` is a thin binary over it; benches use it too.
 
 pub mod app;
+pub mod autostart;
+pub mod clipboard;
 pub mod config;
 pub mod editor;
 pub mod library;

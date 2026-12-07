@@ -66,6 +66,10 @@ pub struct App {
     recorder: Option<Recorder>,
     replay: Option<recorder::State>,
     hotkey_text: String,
+    /// A notification waiting for the runner (a replay saved in the background).
+    notice: Option<(String, String)>,
+    /// Whether ReplayRack starts with Windows; read once, written on change.
+    start_with_windows: bool,
 }
 
 /// Replay lengths offered in the menu, in seconds.
@@ -150,6 +154,8 @@ impl App {
 
         Self {
             hotkey_text: config.recorder.hotkey.clone(),
+            notice: None,
+            start_with_windows: crate::autostart::enabled(),
             recorder,
             replay: None,
             roots_text: join_roots(&config.roots),
@@ -212,8 +218,10 @@ impl App {
             match event {
                 recorder::Event::State(state) => self.replay = Some(state),
                 recorder::Event::Saved(path) => {
-                    let msg = format!("Saved replay \u{201c}{}\u{201d}", file_name(&path));
+                    let name = file_name(&path);
+                    let msg = format!("Saved replay \u{201c}{name}\u{201d}");
                     self.message = Some((msg, Instant::now()));
+                    self.notice = Some(("Replay saved".into(), name));
                 }
                 recorder::Event::Error(e) => self.message = Some((e, Instant::now())),
             }
@@ -312,6 +320,25 @@ impl App {
                         }
                     }));
                 }
+            }
+            UiAction::CopyFile(ids) => {
+                let paths: Vec<PathBuf> = ids.iter().filter_map(|&id| self.path_of(id)).collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let n = paths.len();
+                let msg = match crate::clipboard::copy_files(&paths) {
+                    Ok(()) if n == 1 => "Copied; paste it into a chat or a folder".to_owned(),
+                    Ok(()) => format!("{n} clips copied; paste them into a chat or a folder"),
+                    // No file clipboard here: the paths are the next best thing.
+                    Err(_) => {
+                        let text: Vec<String> =
+                            paths.iter().map(|p| p.display().to_string()).collect();
+                        ctx.copy_text(text.join("\n"));
+                        "Path copied".to_owned()
+                    }
+                };
+                self.message = Some((msg, Instant::now()));
             }
             UiAction::CopyPath(ids) => {
                 let paths: Vec<String> = ids
@@ -483,6 +510,8 @@ impl App {
         let (mut toggle, mut save_now, mut changed) = (false, false, false);
         let settings = &mut self.config.recorder;
         let hotkey_text = &mut self.hotkey_text;
+        let start_with_windows = &mut self.start_with_windows;
+        let mut autostart_changed = false;
         ui.menu_button(egui::RichText::new(text).color(color), |ui| {
             if ui
                 .button(if running { "Turn off" } else { "Turn on" })
@@ -527,6 +556,12 @@ impl App {
                      choose Exit there to quit",
                 )
                 .changed();
+            if crate::autostart::supported() {
+                autostart_changed = ui
+                    .checkbox(start_with_windows, "Start with Windows")
+                    .on_hover_text("Starts in the notification area when you sign in")
+                    .changed();
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Save hotkey");
@@ -540,6 +575,16 @@ impl App {
         .response
         .on_hover_text(hint);
 
+        if autostart_changed {
+            let on = self.start_with_windows;
+            if let Err(e) = crate::autostart::set(on) {
+                self.start_with_windows = !on;
+                self.message = Some((
+                    format!("Could not change starting with Windows: {e}"),
+                    Instant::now(),
+                ));
+            }
+        }
         if toggle {
             self.set_recorder(&ctx, !running);
         }
@@ -743,6 +788,10 @@ impl App {
             },
             can_save: game.is_some(),
         })
+    }
+
+    pub fn take_notice(&mut self) -> Option<(String, String)> {
+        self.notice.take()
     }
 
     pub fn tray_save(&mut self) {

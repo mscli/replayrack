@@ -15,7 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let font = native::system_font();
     let viewport = native::viewport(config.window);
-    runner::run(viewport, runner::Pixels::default(), move |ctx| {
+    let pixels = runner::Pixels {
+        start_in_tray: std::env::args().any(|a| a == replayrack::autostart::TRAY_FLAG),
+        ..Default::default()
+    };
+    runner::run(viewport, pixels, move |ctx| {
         replayrack::app::App::new(ctx, config, font)
     })
 }

@@ -62,6 +62,11 @@ pub trait Shell {
     /// A worker asked for a repaint while the window is hidden: take in its
     /// results without drawing.
     fn background(&mut self) {}
+    /// A notification (title, text) for when the window is not in front, such
+    /// as a replay saved during a game. Taken after every frame and wake.
+    fn take_notice(&mut self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// A child window's position and size in physical pixels.
@@ -101,13 +106,19 @@ impl Shell for crate::app::App {
     fn background(&mut self) {
         crate::app::App::background(self);
     }
+    fn take_notice(&mut self) -> Option<(String, String)> {
+        crate::app::App::take_notice(self)
+    }
 }
 
-/// Window geometry in physical pixels, overriding the viewport builder (benchmarks).
+/// How the window starts: geometry in physical pixels overriding the viewport
+/// builder (benchmarks), and whether it starts hidden in the tray.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pixels {
     pub size: Option<[u32; 2]>,
     pub position: Option<[i32; 2]>,
+    /// Start without showing the window, if the app has a tray icon (`--tray`).
+    pub start_in_tray: bool,
 }
 
 /// Wall-clock phases of one frame.
@@ -159,6 +170,7 @@ pub fn run<A: Shell + 'static>(
         tray_info: None,
         hidden: false,
         told: false,
+        focused: true,
     };
     event_loop.run_app(&mut runner)?;
     Ok(())
@@ -225,6 +237,8 @@ struct Runner<A> {
     hidden: bool,
     /// The note about running in the tray was shown (once per run).
     told: bool,
+    /// The window has the keyboard focus.
+    focused: bool,
 }
 
 impl<A: Shell> Runner<A> {
@@ -349,7 +363,7 @@ impl<A: Shell> Runner<A> {
             reuse,
         );
         let t3 = Instant::now();
-        if self.frames == 0 {
+        if self.frames == 0 && !self.pixels.start_in_tray {
             win.window.set_visible(true);
         }
         let damage = self.renderer.damage();
@@ -468,6 +482,13 @@ impl<A: Shell> Runner<A> {
 
     /// Adds, updates or removes the tray icon as the app asks.
     fn sync_tray(&mut self) {
+        let notice = self.app.as_mut().and_then(Shell::take_notice);
+        if let (Some((title, text)), Some(tray)) = (notice, &self.tray) {
+            // In front, the status bar says it already.
+            if self.hidden || !self.focused {
+                tray.notify(&title, &text);
+            }
+        }
         let want = self.app.as_ref().and_then(Shell::tray);
         if want == self.tray_info && (want.is_some() == self.tray.is_some()) {
             return;
@@ -509,6 +530,12 @@ impl<A: Shell> Runner<A> {
                 );
             }
         }
+    }
+
+    fn minimized(&self) -> bool {
+        self.win
+            .as_ref()
+            .is_some_and(|w| w.window.is_minimized() == Some(true))
     }
 
     fn show_window(&mut self) {
@@ -557,11 +584,26 @@ impl<A: Shell> ApplicationHandler<UserEvent> for Runner<A> {
         }
         self.sync_child(event_loop);
         self.sync_tray();
+        if self.pixels.start_in_tray {
+            if self.tray.is_some() {
+                // Started with the system: stay in the tray, without the note
+                // about closing into it.
+                self.hidden = true;
+                self.told = true;
+                if let Some(app) = &mut self.app {
+                    app.hidden();
+                }
+            } else if let Some(win) = &self.win {
+                // Nothing to keep running in the tray: open normally.
+                win.window.set_visible(true);
+            }
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Wake(..) if self.hidden => {
+            // Hidden or minimized: nothing is drawn, but results are taken in.
+            UserEvent::Wake(..) if self.hidden || self.minimized() => {
                 if let Some(app) = &mut self.app {
                     app.background();
                 }
@@ -622,6 +664,9 @@ impl<A: Shell> ApplicationHandler<UserEvent> for Runner<A> {
             WindowEvent::CloseRequested if self.tray.is_some() => self.hide_window(),
             WindowEvent::CloseRequested => self.close(event_loop),
             event => {
+                if let WindowEvent::Focused(f) = event {
+                    self.focused = f;
+                }
                 let resized = matches!(
                     event,
                     WindowEvent::Resized(_)

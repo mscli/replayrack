@@ -133,6 +133,22 @@ pub fn handle(
             actions.push(UiAction::BeginRename(id));
         }
     }
+    // Ctrl+C arrives as a copy event rather than a key.
+    let copy = ctx.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+        i.events.len() != before
+    });
+    if copy {
+        let on_screen: Vec<u32> = state
+            .targets()
+            .into_iter()
+            .filter(|t| groups.iter().any(|g| g.contains(t)))
+            .collect();
+        if !on_screen.is_empty() {
+            actions.push(UiAction::CopyFile(on_screen));
+        }
+    }
     if pressed(Modifiers::COMMAND, Key::A) {
         let all: Vec<u32> = groups.iter().flatten().copied().collect();
         state.select_all(&all);

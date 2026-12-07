@@ -14,11 +14,11 @@ Windows is the primary platform; Linux is supported (without the recorder).
 | Grid | Thumbnail, name, duration, size and date; collapsible groups; sorting by date, name, size or duration (by date, the game with the newest clip comes first); fuzzy search |
 | Quick editor | Enter or double-click. Set in and out points and save `<name> (cut).<ext>` next to the source, which is never modified. Fast mode copies streams from the nearest keyframe; precise mode re-encodes the video for a frame-exact cut |
 | mpv | Ctrl+Enter or middle-click opens a clip in a reused mpv instance |
-| Context menu | Edit, open in mpv, show in folder, copy path, rename, move to Recycle Bin |
+| Context menu | Edit, open in mpv, show in folder, copy (as files, to paste into a chat or folder), copy path, rename, move to Recycle Bin |
 | Hover preview | Optional scrubbing through frames while hovering |
 | Replay recorder | Windows. Keeps the last minutes of the game and saves them with a hotkey (see below) |
 
-Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and Copy path then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), Enter (save), Esc (close).
+Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), Enter (save), Esc (close).
 
 Formats: mp4, mkv, webm, mov, avi.
 
@@ -30,7 +30,7 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 - **Capture.** Windows Graphics Capture of the game window, with nothing loaded into the game, encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
 - **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
-- **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area. Click the icon to reopen it; choose Exit there to quit. Starting ReplayRack again reopens the running one.
+- **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
 
 ### Cost
 

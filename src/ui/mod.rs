@@ -31,6 +31,8 @@ pub enum UiAction {
     /// Open in the built-in editor.
     Edit(u32),
     Reveal(u32),
+    /// Copy the files, to paste into a chat or a folder (Ctrl+C).
+    CopyFile(Vec<u32>),
     /// Copy the paths, one per line.
     CopyPath(Vec<u32>),
     /// Start inline rename (F2).

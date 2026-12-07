@@ -15,6 +15,7 @@ pub fn clip_menu(ui: &mut egui::Ui, clip: &Clip, targets: &[u32], actions: &mut 
     let items: Vec<(String, UiAction)> = if targets.len() > 1 {
         let n = targets.len();
         vec![
+            ("Copy".into(), UiAction::CopyFile(targets.to_vec())),
             ("Copy paths".into(), UiAction::CopyPath(targets.to_vec())),
             (
                 format!("{TRASH_LABEL} ({n} clips)"),
@@ -26,6 +27,7 @@ pub fn clip_menu(ui: &mut egui::Ui, clip: &Clip, targets: &[u32], actions: &mut 
             ("Edit".into(), UiAction::Edit(id)),
             ("Open in mpv".into(), UiAction::Open(id)),
             ("Show in folder".into(), UiAction::Reveal(id)),
+            ("Copy".into(), UiAction::CopyFile(vec![id])),
             ("Copy path".into(), UiAction::CopyPath(vec![id])),
             ("Rename".into(), UiAction::BeginRename(id)),
             (TRASH_LABEL.into(), UiAction::Trash(vec![id])),
