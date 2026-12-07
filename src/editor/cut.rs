@@ -434,7 +434,10 @@ mod tests {
         let mkv = Path::new("a.b.mkv");
         assert_eq!(output_path(mkv, |_| false), Path::new("a.b (cut).mkv"));
         let out = dir.join("run 1 (cut).mp4");
-        assert_eq!(temp_path(&out), dir.join(".run 1 (cut).mp4.replayrack-part"));
+        assert_eq!(
+            temp_path(&out),
+            dir.join(".run 1 (cut).mp4.replayrack-part")
+        );
         assert!(!crate::model::is_video(&temp_path(&out)));
         assert_eq!(muxer("MKV"), "matroska");
         assert_eq!(muxer("mp4"), "mp4");

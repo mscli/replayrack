@@ -1,9 +1,9 @@
 mod common;
 
+use common::{make_clips, measure, skip, Report};
 use replayrack::config::SortKey;
 use replayrack::ui::search::build_view;
 use replayrack::ui::View;
-use common::{make_clips, measure, skip, Report};
 use std::hint::black_box;
 use std::process::ExitCode;
 

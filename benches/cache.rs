@@ -1,7 +1,7 @@
 mod common;
 
-use replayrack::library::cache::{load, save};
 use common::{make_clips, measure, skip, Report};
+use replayrack::library::cache::{load, save};
 use std::hint::black_box;
 use std::process::ExitCode;
 

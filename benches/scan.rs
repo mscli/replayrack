@@ -1,7 +1,7 @@
 mod common;
 
-use replayrack::library::scan::scan;
 use common::{measure, skip, Report};
+use replayrack::library::scan::scan;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;

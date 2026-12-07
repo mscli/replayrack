@@ -13,8 +13,8 @@
 //! the editor while playing and idles on the grid again. For each phase it prints
 //! the frames drawn, the rows presented and the process CPU time.
 
-use replayrack::render::runner::{self, ChildRect, FrameTiming, Shell};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
+use replayrack::render::runner::{self, ChildRect, FrameTiming, Shell};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
