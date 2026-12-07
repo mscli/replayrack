@@ -32,7 +32,7 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 
 ### Cost
 
-Measured on an RTX 5090 with Overwatch at 2560x1440 (frame cap about 225 fps), recording at 60 fps, with PresentMon:
+Measured on an RTX 5090 with Overwatch at 2560x1440 (frame cap about 225 fps), recording at 60 fps, with PresentMon (two sessions of 35–40-second runs, alternating with and without recording; NVIDIA Instant Replay with its existing settings). Nothing runs while the recorder is off.
 
 | | Without recording | ReplayRack | NVIDIA Instant Replay |
 |---|---|---|---|
@@ -40,7 +40,7 @@ Measured on an RTX 5090 with Overwatch at 2560x1440 (frame cap about 225 fps), r
 | 1 % low | 209–211 fps | 203–210 fps | 209 fps |
 | Game GPU time per frame | 2.4 ms | +0.1 to +0.5 ms | +0.2 ms |
 
-ffmpeg uses 5–7 % of one CPU core and about 290 MB of memory; the buffer writes 13–40 Mbit/s. In the tray, ReplayRack uses about 30 MB and under 0.2 % of one core. A GPU-bound game without a frame cap would lose frame rate roughly in proportion to the added GPU time (not measured).
+ffmpeg uses 5–7 % of one CPU core and about 290 MB of memory; the buffer writes 13–40 Mbit/s depending on the scene (490 MB to 1.5 GB for 5 minutes). Saving a 30-second replay takes about 0.4 s, a 5-minute replay about 1.8 s. In the tray, ReplayRack uses about 30 MB and under 0.2 % of one core. A GPU-bound game without a frame cap would lose frame rate roughly in proportion to the added GPU time (not measured).
 
 ### Compared with NVIDIA Instant Replay and Medal
 
