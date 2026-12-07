@@ -1,6 +1,6 @@
 //! On-disk index cache: magic + version header, then a bincode body.
 
-use crate::model::Clip;
+use crate::model::{Clip, ThumbState};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -29,7 +29,24 @@ pub fn load(path: &Path) -> io::Result<Vec<Clip>> {
     for c in &mut clips {
         c.group = super::scan::intern(&mut groups, c.group.clone());
     }
+    forget_lost_thumbnails(&mut clips);
     Ok(clips)
+}
+
+/// Thumbnails whose folder no longer exists (the cache was moved or deleted) are
+/// found or made again. One check per folder, not per file, keeps loading fast.
+fn forget_lost_thumbnails(clips: &mut [Clip]) {
+    let mut folders = HashMap::<std::path::PathBuf, bool>::new();
+    for c in clips.iter_mut() {
+        let ThumbState::Ready(path) = &c.thumb else {
+            continue;
+        };
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let exists = *folders.entry(folder).or_insert_with_key(|f| f.is_dir());
+        if !exists {
+            c.thumb = ThumbState::None;
+        }
+    }
 }
 
 pub fn save(path: &Path, clips: &[Clip]) -> io::Result<()> {
@@ -82,12 +99,30 @@ mod tests {
     fn round_trip() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("index.bin");
-        let v = clips(50);
+        let mut v = clips(50);
+        for c in &mut v {
+            if let ThumbState::Ready(t) = &mut c.thumb {
+                *t = d.path().join(t.file_name().unwrap());
+            }
+        }
         save(&p, &v).unwrap();
         let back = load(&p).unwrap();
         assert_eq!(back, v);
         assert!(Arc::ptr_eq(&back[0].group, &back[10].group));
         assert!(!d.path().join("index.bin.tmp").exists());
+    }
+
+    #[test]
+    fn thumbnails_in_a_lost_folder_are_found_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.bin");
+        let mut v = clips(6);
+        v[0].thumb = ThumbState::Ready(d.path().join("kept.webp"));
+        v[3].thumb = ThumbState::Ready(d.path().join("gone").join("lost.webp"));
+        save(&p, &v).unwrap();
+        let back = load(&p).unwrap();
+        assert_eq!(back[0].thumb, v[0].thumb);
+        assert_eq!(back[3].thumb, ThumbState::None);
     }
 
     #[test]

@@ -533,7 +533,7 @@ impl App {
             ui.separator();
             ui.weak("Frame rate");
             ui.horizontal(|ui| {
-                for fps in [30, 60] {
+                for fps in [30, 60, 120] {
                     changed |= ui
                         .radio_value(&mut settings.fps, fps, format!("{fps} fps"))
                         .changed();

@@ -56,7 +56,7 @@ From the vendors' documentation; Medal's performance was not measured.
 | Microphone | Mixed into one track | Separate track available | Separate track available |
 | Codecs | H.264 | H.264, HEVC, AV1 | H.264, HEVC, AV1 |
 | GPUs | NVIDIA, AMD, Intel, or CPU | NVIDIA | NVIDIA, AMD, Intel, or CPU |
-| Frame rate | 30 or 60 fps (up to 240 in the config) | Up to 120 fps | Configurable |
+| Frame rate | 30, 60 or 120 fps (up to 240 in the config) | Up to 120 fps | Configurable |
 | Replay length | 30 s to 20 min | Configurable | 15 s to 10 min, or custom |
 | Account | None | None | Required |
 | Source | Open | Closed | Closed |
