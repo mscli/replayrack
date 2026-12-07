@@ -2,6 +2,8 @@
 
 A lightweight library browser for game recordings. It indexes folders, groups clips by game, plays and trims them with [mpv](https://mpv.io), and keeps a replay buffer of the game being played.
 
+![ReplayRack: browsing, searching and trimming clips](docs/demo.gif)
+
 Windows is the primary platform; Linux is supported (without the recorder).
 
 ## Features
