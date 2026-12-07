@@ -572,6 +572,8 @@ impl App {
         // While the editor is open, the grid stays drawn behind its backdrop but
         // takes no input: keys go to the editor, the backdrop takes the pointer.
         let editing = self.editor.as_ref().is_some_and(Editor::is_open);
+        // Before the keys: Esc clears the search there.
+        let query_before = self.state.query.clone();
         let mut actions = if editing {
             Vec::new()
         } else {
@@ -583,7 +585,6 @@ impl App {
                 &self.collapsed,
             )
         };
-        let query_before = self.state.query.clone();
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
