@@ -1,0 +1,21 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use replayrack::render::runner;
+use replayrack::ui::native;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = replayrack::app::STARTED.set(std::time::Instant::now());
+    // Running in the tray already: show that window instead of a second recorder.
+    if replayrack::tray::open_running() {
+        return Ok(());
+    }
+    let config = replayrack::config::Config::load().unwrap_or_else(|e| {
+        eprintln!("config: {e}");
+        Default::default()
+    });
+    let font = native::system_font();
+    let viewport = native::viewport(config.window);
+    runner::run(viewport, runner::Pixels::default(), move |ctx| {
+        replayrack::app::App::new(ctx, config, font)
+    })
+}

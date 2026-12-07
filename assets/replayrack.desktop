@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ReplayRack
+Comment=A fast native clip library for game recordings
+Exec=replayrack
+Icon=replayrack
+Categories=AudioVideo;Video;
+Terminal=false
+StartupWMClass=replayrack

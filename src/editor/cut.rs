@@ -1,0 +1,610 @@
+//! Saving a cut with ffmpeg: output naming, argument builders, hardware encoder
+//! detection and the background save with progress and cancellation.
+//!
+//! The cut is written to a hidden temporary file (an extension the library
+//! ignores) and moved into place under a free name when complete, so the watcher
+//! sees one finished file. The source is never written to.
+
+use crate::media::process::{run_cancellable, run_streaming, RunError};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How a cut is saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    /// Stream copy: instant and lossless, but starts at the keyframe at or before
+    /// the in point.
+    #[default]
+    Fast,
+    /// Re-encodes the video for frame-exact cuts; audio is copied.
+    Precise,
+}
+
+/// A video encoder for precise cuts, in order of preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    X264,
+}
+
+impl Encoder {
+    const HARDWARE: [Encoder; 3] = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoder::Nvenc => "h264_nvenc",
+            Encoder::Qsv => "h264_qsv",
+            Encoder::Amf => "h264_amf",
+            Encoder::X264 => "libx264",
+        }
+    }
+
+    /// Codec options: a fast preset at a quality close to typical recordings (the
+    /// hardware settings give about the bitrate of a 1440p60 game recording).
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Encoder::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "23",
+                "-b:v",
+                "0",
+            ],
+            Encoder::Qsv => &[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "faster",
+                "-global_quality",
+                "23",
+            ],
+            Encoder::Amf => &[
+                "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22",
+            ],
+            Encoder::X264 => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"],
+        }
+    }
+}
+
+/// `<stem> (cut).<ext>`, then `(cut 2)`, `(cut 3)`, ... : the first name for which
+/// `exists` is false.
+pub fn output_path(src: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".into());
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mp4".into());
+    for n in 1u32.. {
+        let suffix = if n == 1 {
+            "cut".to_owned()
+        } else {
+            format!("cut {n}")
+        };
+        let candidate = src.with_file_name(format!("{stem} ({suffix}).{ext}"));
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("some name is free")
+}
+
+/// The hidden file ffmpeg writes to before the cut is moved to `out`.
+pub fn temp_path(out: &Path) -> PathBuf {
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    out.with_file_name(format!(".{name}.replayrack-part"))
+}
+
+/// ffmpeg's muxer for an output extension (the temporary file has none it knows).
+pub fn muxer(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "mkv" => "matroska",
+        "webm" => "webm",
+        "mov" => "mov",
+        "avi" => "avi",
+        _ => "mp4",
+    }
+}
+
+fn secs(t: f64) -> String {
+    format!("{:.3}", t.max(0.0))
+}
+
+fn common(src: &Path, start: f64, end: f64) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-ss",
+        &secs(start),
+        "-to",
+        &secs(end),
+        "-i",
+    ]
+    .map(Into::into)
+    .into();
+    args.push(src.as_os_str().to_owned());
+    args
+}
+
+fn finish(args: &mut Vec<OsString>, out: &Path, format: &str) {
+    for a in ["-f", format, "-y"] {
+        args.push(a.into());
+    }
+    args.push(out.as_os_str().to_owned());
+}
+
+/// Lossless stream copy of `start..end` (all streams).
+pub fn fast_args(src: &Path, start: f64, end: f64, out: &Path, format: &str) -> Vec<OsString> {
+    let mut args = common(src, start, end);
+    for a in ["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"] {
+        args.push(a.into());
+    }
+    finish(&mut args, out, format);
+    args
+}
+
+/// Frame-exact cut: the first video stream re-encoded with `encoder`, every audio
+/// stream copied.
+pub fn precise_args(
+    src: &Path,
+    start: f64,
+    end: f64,
+    out: &Path,
+    format: &str,
+    encoder: Encoder,
+) -> Vec<OsString> {
+    let mut args = common(src, start, end);
+    for a in ["-map", "0:v:0", "-map", "0:a?"] {
+        args.push(a.into());
+    }
+    for a in encoder.args() {
+        args.push(a.into());
+    }
+    for a in ["-pix_fmt", "yuv420p", "-c:a", "copy"] {
+        args.push(a.into());
+    }
+    finish(&mut args, out, format);
+    args
+}
+
+/// Output time in seconds from one `-progress` line (`out_time_us=...`).
+pub fn parse_progress(line: &str) -> Option<f64> {
+    let (key, value) = line.trim().split_once('=')?;
+    match key {
+        // Both are microseconds (`out_time_ms` is misnamed in ffmpeg).
+        "out_time_us" | "out_time_ms" => value.parse::<i64>().ok().map(|us| us.max(0) as f64 / 1e6),
+        _ => None,
+    }
+}
+
+/// The encoders ffmpeg lists (`ffmpeg -encoders`) among `wanted`.
+pub fn listed_encoders(list: &str, wanted: &[Encoder]) -> Vec<Encoder> {
+    wanted
+        .iter()
+        .copied()
+        .filter(|e| {
+            list.lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(e.name()))
+        })
+        .collect()
+}
+
+/// The best working encoder: the first hardware encoder that ffmpeg lists and that
+/// can encode a test frame on this machine, else libx264. Probed once per run.
+pub fn best_encoder() -> Encoder {
+    static BEST: OnceLock<Encoder> = OnceLock::new();
+    *BEST.get_or_init(|| {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-encoders"]);
+        let Ok(list) = run_cancellable(&mut cmd, None) else {
+            return Encoder::X264;
+        };
+        let list = String::from_utf8_lossy(&list);
+        listed_encoders(&list, &Encoder::HARDWARE)
+            .into_iter()
+            .find(|&e| {
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+                    .arg("color=c=black:s=256x144:r=30:d=0.2")
+                    .args(e.args())
+                    .args(["-pix_fmt", "yuv420p", "-f", "null", "-"]);
+                run_cancellable(&mut cmd, None).is_ok()
+            })
+            .unwrap_or(Encoder::X264)
+    })
+}
+
+/// A cut to save.
+#[derive(Debug, Clone)]
+pub struct SaveJob {
+    pub src: PathBuf,
+    pub start: f64,
+    pub end: f64,
+    pub mode: SaveMode,
+}
+
+/// A running save: progress, cancellation and the result.
+pub struct Saving {
+    /// Done fraction in thousandths.
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    result: crossbeam_channel::Receiver<Result<PathBuf, String>>,
+    pub mode: SaveMode,
+}
+
+impl Saving {
+    pub fn progress(&self) -> f32 {
+        self.progress.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// The outcome once finished: the new file, or an error to show.
+    pub fn poll(&self) -> Option<Result<PathBuf, String>> {
+        self.result.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+impl Saving {
+    /// A save whose result is sent through `result` by the test.
+    pub fn for_test(result: crossbeam_channel::Receiver<Result<PathBuf, String>>) -> Self {
+        Self {
+            progress: Arc::new(AtomicU32::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            result,
+            mode: SaveMode::Fast,
+        }
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Starts saving `job` on a new thread; `ctx` is woken for progress (at most 10
+/// times a second) and when done.
+pub fn save(job: SaveJob, ctx: egui::Context) -> Saving {
+    let progress = Arc::new(AtomicU32::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, result) = crossbeam_channel::bounded(1);
+    let mode = job.mode;
+    {
+        let (progress, cancel) = (progress.clone(), cancel.clone());
+        std::thread::Builder::new()
+            .name("cut".into())
+            .spawn(move || {
+                let r = run(&job, &progress, &cancel, &ctx);
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            })
+            .expect("spawn cut thread");
+    }
+    Saving {
+        progress,
+        cancel,
+        result,
+        mode,
+    }
+}
+
+fn run(
+    job: &SaveJob,
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
+    let planned = output_path(&job.src, Path::exists);
+    let tmp = temp_path(&planned);
+    let ext = planned
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let format = muxer(&ext);
+    let length = (job.end - job.start).max(0.001);
+    let mut woke = Instant::now();
+    let mut encode = |args: Vec<OsString>| {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(args);
+        run_streaming(&mut cmd, cancel, |line| {
+            if let Some(t) = parse_progress(line) {
+                let f = (t / length).clamp(0.0, 1.0);
+                progress.store((f * 1000.0) as u32, Ordering::Relaxed);
+                if woke.elapsed() >= Duration::from_millis(100) {
+                    woke = Instant::now();
+                    ctx.request_repaint();
+                }
+            }
+        })
+    };
+    let result = match job.mode {
+        SaveMode::Fast => encode(fast_args(&job.src, job.start, job.end, &tmp, format)),
+        SaveMode::Precise => {
+            let best = best_encoder();
+            let args = |e| precise_args(&job.src, job.start, job.end, &tmp, format, e);
+            match encode(args(best)) {
+                // A hardware encoder that passed the probe can still refuse a stream
+                // (size, pixel format): fall back to the software encoder.
+                Err((RunError::Failed, _)) if best != Encoder::X264 => {
+                    progress.store(0, Ordering::Relaxed);
+                    encode(args(Encoder::X264))
+                }
+                r => r,
+            }
+        }
+    };
+    let finished = match result {
+        Ok(()) if std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) => place(&tmp, &job.src),
+        Ok(()) => Err("ffmpeg produced no output".to_owned()),
+        Err((RunError::Cancelled, _)) => Err("Cancelled".to_owned()),
+        Err((_, msg)) if msg.is_empty() => Err("ffmpeg failed (is it installed?)".to_owned()),
+        Err((_, msg)) => Err(format!("ffmpeg failed: {msg}")),
+    };
+    if finished.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    finished
+}
+
+/// Moves the finished temporary file to the first free cut name without ever
+/// replacing a file: a hard link fails if the name is taken. Volumes without hard
+/// links fall back to a checked rename.
+fn place(tmp: &Path, src: &Path) -> Result<PathBuf, String> {
+    for _ in 0..100 {
+        let out = output_path(src, Path::exists);
+        match std::fs::hard_link(tmp, &out) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if out.exists() {
+                    continue;
+                }
+                return std::fs::rename(tmp, &out)
+                    .map(|()| out)
+                    .map_err(|e| format!("Could not save the cut: {e}"));
+            }
+        }
+    }
+    Err("Could not find a free file name".to_owned())
+}
+
+/// Keyframe times of the first video stream, read from packet flags (no decoding).
+pub fn keyframes(src: &Path, cancel: &AtomicBool) -> Vec<f64> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
+        .arg(src);
+    match run_cancellable(&mut cmd, Some(cancel)) {
+        Ok(out) => super::trim::parse_keyframes(&String::from_utf8_lossy(&out)),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn names() {
+        let src = Path::new("clips").join("Game").join("run 1.mp4");
+        let dir = src.parent().unwrap();
+        assert_eq!(output_path(&src, |_| false), dir.join("run 1 (cut).mp4"));
+        let taken = [dir.join("run 1 (cut).mp4"), dir.join("run 1 (cut 2).mp4")];
+        assert_eq!(
+            output_path(&src, |p| taken.iter().any(|t| t == p)),
+            dir.join("run 1 (cut 3).mp4")
+        );
+        // The source container is kept, so a stream copy always fits.
+        let mkv = Path::new("a.b.mkv");
+        assert_eq!(output_path(mkv, |_| false), Path::new("a.b (cut).mkv"));
+        let out = dir.join("run 1 (cut).mp4");
+        assert_eq!(temp_path(&out), dir.join(".run 1 (cut).mp4.replayrack-part"));
+        assert!(!crate::model::is_video(&temp_path(&out)));
+        assert_eq!(muxer("MKV"), "matroska");
+        assert_eq!(muxer("mp4"), "mp4");
+        assert_eq!(muxer("webm"), "webm");
+    }
+
+    #[test]
+    fn fast_arguments() {
+        let args = strings(fast_args(
+            Path::new("in.mp4"),
+            1.5,
+            12.25,
+            Path::new("out.part"),
+            "mp4",
+        ));
+        assert_eq!(
+            args,
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                "-ss",
+                "1.500",
+                "-to",
+                "12.250",
+                "-i",
+                "in.mp4",
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-f",
+                "mp4",
+                "-y",
+                "out.part"
+            ]
+        );
+    }
+
+    #[test]
+    fn precise_arguments() {
+        let args = strings(precise_args(
+            Path::new("in.mkv"),
+            0.0,
+            3.0,
+            Path::new("out.part"),
+            "matroska",
+            Encoder::X264,
+        ));
+        let tail = &args[13..];
+        assert_eq!(
+            tail,
+            [
+                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf",
+                "18", "-pix_fmt", "yuv420p", "-c:a", "copy", "-f", "matroska", "-y", "out.part"
+            ]
+        );
+        let nvenc = strings(precise_args(
+            Path::new("in.mp4"),
+            0.0,
+            3.0,
+            Path::new("o"),
+            "mp4",
+            Encoder::Nvenc,
+        ));
+        assert!(nvenc.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-cq", "23"]));
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(parse_progress("out_time_us=1500000"), Some(1.5));
+        assert_eq!(parse_progress("out_time_ms=2000000\n"), Some(2.0));
+        assert_eq!(parse_progress("out_time_us=-5"), Some(0.0));
+        assert_eq!(parse_progress("out_time_us=N/A"), None);
+        assert_eq!(parse_progress("progress=end"), None);
+        assert_eq!(parse_progress("frame=12"), None);
+    }
+
+    #[test]
+    fn encoder_list() {
+        let list = " V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n \
+                    V....D libx264              libx264 H.264\n \
+                    V....D h264_amf             AMD AMF H.264 Encoder\n";
+        assert_eq!(
+            listed_encoders(list, &Encoder::HARDWARE),
+            [Encoder::Nvenc, Encoder::Amf]
+        );
+        assert!(listed_encoders("", &Encoder::HARDWARE).is_empty());
+    }
+
+    #[test]
+    fn place_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(dir.path().join("clip (cut).mp4"), b"older cut").unwrap();
+        let tmp = temp_path(&dir.path().join("clip (cut 2).mp4"));
+        std::fs::write(&tmp, b"new cut").unwrap();
+        let out = place(&tmp, &src).unwrap();
+        assert_eq!(out, dir.path().join("clip (cut 2).mp4"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"new cut");
+        assert_eq!(
+            std::fs::read(dir.path().join("clip (cut).mp4")).unwrap(),
+            b"older cut"
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"source");
+        assert!(!tmp.exists());
+    }
+
+    /// Needs ffmpeg on `PATH` and `REPLAYRACK_TEST_MEDIA` pointing at a folder of
+    /// clips. Saves a fast and a precise cut of the first clip into a temporary
+    /// folder and prints the timings.
+    #[test]
+    #[ignore]
+    fn real_cuts() {
+        let media = std::env::var_os("REPLAYRACK_TEST_MEDIA").expect("set REPLAYRACK_TEST_MEDIA");
+        let src = jwalk::WalkDir::new(media)
+            .into_iter()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| crate::model::is_video(p))
+            .expect("a clip");
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join(format!(
+            "source.{}",
+            src.extension().unwrap().to_string_lossy()
+        ));
+        std::fs::copy(&src, &copy).unwrap();
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        let k = keyframes(&copy, &cancel);
+        println!("{} keyframes in {:.1?}", k.len(), t.elapsed());
+        let ctx = egui::Context::default();
+        for mode in [SaveMode::Fast, SaveMode::Precise] {
+            let t = Instant::now();
+            let saving = save(
+                SaveJob {
+                    src: copy.clone(),
+                    start: 2.0,
+                    end: 5.0,
+                    mode,
+                },
+                ctx.clone(),
+            );
+            let out = loop {
+                if let Some(r) = saving.poll() {
+                    break r.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            println!(
+                "{mode:?}: {:.1?}, {} KB, encoder {:?}",
+                t.elapsed(),
+                std::fs::metadata(&out).unwrap().len() / 1024,
+                (mode == SaveMode::Precise).then(best_encoder)
+            );
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+    }
+}
