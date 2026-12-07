@@ -67,8 +67,7 @@ pub fn select(list: &[Segment], seconds: u32) -> &[Segment] {
 /// What to capture and how.
 #[derive(Debug, Clone)]
 pub struct Capture {
-    /// The game window.
-    pub hwnd: u64,
+    pub source: Source,
     pub fps: u32,
     /// Replay length.
     pub seconds: u32,
@@ -80,6 +79,20 @@ pub struct Capture {
     /// Frames are stamped with their arrival time relative to it, and the audio
     /// stream starts at it, so the two line up however long ffmpeg takes to start.
     pub origin_us: u64,
+}
+
+/// Where frames come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The monitor a fullscreen game covers, by DXGI adapter and output index
+    /// (Desktop Duplication). It reads the finished screen image and leaves the
+    /// game's own path to the display alone; window capture instead makes the
+    /// compositor present the game, which adds a frame of input latency.
+    Monitor { adapter: u32, output: u32 },
+    /// One window (Windows Graphics Capture): games in a window, which the
+    /// compositor presents anyway, and fullscreen games Desktop Duplication cannot
+    /// read.
+    Window(u64),
 }
 
 fn push(args: &mut Vec<OsString>, items: &[&str]) {
@@ -156,11 +169,22 @@ fn encoder_args(encoder: Encoder, fps: u32) -> Vec<String> {
 /// a regular stutter. Capturing up to twice the rate leaves a fresh frame for every
 /// slot; the extra frames are dropped on the GPU.
 fn video_filter(c: &Capture) -> String {
+    let grab = match c.source {
+        // Fresh frames only (no duplicates): the fps filter below fills the gaps,
+        // and polling at twice the rate leaves a fresh frame for every slot, as
+        // for window capture. 8-bit output, as NVENC takes no floating-point
+        // frames from an HDR desktop.
+        Source::Monitor { output, .. } => format!(
+            "ddagrab=output_idx={output}:framerate={}:draw_mouse=0:dup_frames=0:output_fmt=8bit",
+            c.fps * 2
+        ),
+        Source::Window(hwnd) => format!(
+            "gfxcapture=hwnd={hwnd}:max_framerate={}:capture_cursor=0",
+            c.fps * 2
+        ),
+    };
     let mut f = format!(
-        "gfxcapture=hwnd={}:max_framerate={}:capture_cursor=0,\
-         setpts=(RTCTIME-{})/(TB*1000000),fps={fps}",
-        c.hwnd,
-        c.fps * 2,
+        "{grab},setpts=(RTCTIME-{})/(TB*1000000),fps={fps}",
         c.origin_us,
         fps = c.fps
     );
@@ -179,6 +203,20 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
         &mut args,
         &["-hide_banner", "-nostdin", "-v", "error", "-y"],
     );
+    // The filters run on the GPU; one CPU thread is enough for them.
+    push(&mut args, &["-filter_threads", "1"]);
+    if let Source::Monitor { adapter, .. } = c.source {
+        // Duplication, filters and encoder on the GPU the monitor is attached to.
+        push(
+            &mut args,
+            &[
+                "-init_hw_device",
+                &format!("d3d11va=dd:{adapter}"),
+                "-filter_hw_device",
+                "dd",
+            ],
+        );
+    }
     let rate = SAMPLE_RATE.to_string();
     let channels = CHANNELS.to_string();
     if c.audio {
@@ -395,7 +433,7 @@ mod tests {
 
     fn capture(audio: bool, encoder: Encoder) -> Capture {
         Capture {
-            hwnd: 42,
+            source: Source::Window(42),
             fps: 60,
             seconds: 300,
             encoder,
@@ -431,6 +469,29 @@ mod tests {
         assert!(line.contains("fps=60,hwdownload,format=bgra,format=nv12[v]"));
         let line = joined(&capture_args(&capture(false, Encoder::Nvenc)));
         assert!(!line.contains("-c:a") && !line.contains("-map 0:a"));
+        assert!(!line.contains("-init_hw_device"));
+    }
+
+    #[test]
+    fn monitor_capture_command() {
+        let mut c = capture(true, Encoder::Nvenc);
+        c.source = Source::Monitor {
+            adapter: 1,
+            output: 0,
+        };
+        let line = joined(&capture_args(&c));
+        assert!(
+            line.contains("-init_hw_device d3d11va=dd:1 -filter_hw_device dd"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "ddagrab=output_idx=0:framerate=120:draw_mouse=0:dup_frames=0:output_fmt=8bit,\
+                 setpts=(RTCTIME-7)/(TB*1000000),fps=60[v]"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("gfxcapture"));
     }
 
     #[test]

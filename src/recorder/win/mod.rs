@@ -153,13 +153,19 @@ struct Ring {
     format: (i32, i32, u32),
     /// Whether ffmpeg is still writing it.
     recording: AtomicBool,
+    /// Newest segments left out of replays: the seconds before a monitor capture
+    /// paused, when something other than the game was on screen.
+    cut: AtomicU32,
 }
 
 impl Ring {
     fn segments(&self) -> Vec<Segment> {
-        std::fs::read_to_string(self.dir.join(buffer::LIST))
+        let mut list = std::fs::read_to_string(self.dir.join(buffer::LIST))
             .map(|t| buffer::parse_list(&t))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let cut = self.cut.load(Ordering::Relaxed) as usize;
+        list.truncate(list.len().saturating_sub(cut));
+        list
     }
 
     /// Whether the game may still be played: its process runs (or, if that cannot
@@ -182,6 +188,9 @@ const RETRIES: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// A capture that ran this long counts as working.
 const STABLE: Duration = Duration::from_secs(60);
+/// Health ticks (seconds) a fullscreen game must stay out of front before its
+/// monitor capture pauses.
+const AWAY_TICKS: u32 = 2;
 
 /// A game whose capture failed.
 struct Failure {
@@ -194,6 +203,10 @@ struct Failure {
 /// One game being recorded.
 struct Session {
     game: game::Game,
+    source: buffer::Source,
+    /// The monitor the game was on at the start (a handle value): monitor capture
+    /// follows the game when it moves.
+    monitor: isize,
     started: Instant,
     child: Child,
     ring: Arc<Ring>,
@@ -213,6 +226,11 @@ struct Worker {
     past: Vec<Arc<Ring>>,
     /// A game whose capture failed, retried a few times.
     failed: Option<Failure>,
+    /// Fullscreen games Desktop Duplication cannot read (exclusive fullscreen):
+    /// recorded through window capture instead.
+    window_only: std::collections::HashSet<isize>,
+    /// Seconds in a row the recorded fullscreen game has not been in front.
+    away: u32,
     /// Saves in progress, finished before the recorder stops.
     saves: Vec<JoinHandle<()>>,
     hotkey: Option<Hotkey>,
@@ -231,6 +249,8 @@ impl Worker {
             session: None,
             past: Vec::new(),
             failed: None,
+            window_only: std::collections::HashSet::new(),
+            away: 0,
             saves: Vec::new(),
             hotkey: None,
             job: kill_on_close_job(),
@@ -403,17 +423,30 @@ impl Worker {
         // the performance counter for the audio packets.
         let (origin_us, origin_ticks) = (wall_us(), ticks_now());
         let fps = self.settings.fps.clamp(10, 240);
+        // A fullscreen game is recorded from its monitor, which leaves the game's
+        // own path to the display alone (see `buffer::Source`).
+        let output = (game.fullscreen && !self.window_only.contains(&game.hwnd))
+            .then(|| game::monitor_output(game.hwnd))
+            .flatten();
+        let (monitor, monitor_size) = game::monitor_of(game.hwnd);
+        let (source, size) = match output {
+            Some((adapter, output)) => (buffer::Source::Monitor { adapter, output }, monitor_size),
+            None => (buffer::Source::Window(game.hwnd as u64), game.size),
+        };
+        self.away = 0;
         let ring = Arc::new(Ring {
             dir: dir.clone(),
             pid: game.pid,
             hwnd: game.hwnd,
             game: game.name.clone(),
-            format: (game.size.0, game.size.1, fps),
+            // The size of the frames: the monitor's for monitor capture.
+            format: (size.0, size.1, fps),
             recording: AtomicBool::new(true),
+            cut: AtomicU32::new(0),
         });
         let capture = Capture {
             origin_us,
-            hwnd: game.hwnd as u64,
+            source,
             fps,
             seconds: self.settings.seconds.clamp(10, 3600),
             encoder: cut::best_encoder(),
@@ -475,6 +508,8 @@ impl Worker {
         }));
         self.session = Some(Session {
             game,
+            source,
+            monitor,
             started: Instant::now(),
             child,
             ring,
@@ -545,6 +580,10 @@ impl Worker {
     /// resolution, and picks up a game the foreground hook missed (such as one
     /// that was still being restored from the taskbar when it came to the front).
     fn health(&mut self) {
+        // Windows that closed take their fallback with them (handles are reused).
+        // SAFETY: plain query on window handles.
+        self.window_only
+            .retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
         if let Some(s) = &mut self.session {
             let hwnd = s.game.hwnd;
             if let Ok(Some(_)) = s.child.try_wait() {
@@ -553,20 +592,36 @@ impl Worker {
                 // SAFETY: plain query on a window handle.
                 let closed = !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool();
                 let lasted = s.started.elapsed();
+                let monitor = matches!(s.source, buffer::Source::Monitor { .. });
+                let produced = !s.ring.segments().is_empty();
                 self.stop_session(true);
-                if !closed {
+                if !closed && monitor && produced {
+                    // Desktop Duplication loses the screen whenever the display
+                    // mode changes (alt-tab in and out of fullscreen). It had
+                    // recorded, so this is passing: restart at once, quietly and
+                    // without counting it as a failure.
+                    self.failed = None;
+                } else if !closed {
                     // A capture that ran for a while failed for a passing reason
                     // (a display mode change, a driver reset): start counting anew.
                     let count = match &self.failed {
                         Some(f) if f.hwnd == hwnd && lasted < STABLE => f.count + 1,
                         _ => 1,
                     };
+                    // Monitor capture failing again without a single frame: the
+                    // game is in exclusive fullscreen, which Desktop Duplication
+                    // cannot read. (A mode change after recording is passing.)
+                    let fallback = monitor && !produced && count >= 2;
+                    if fallback {
+                        self.window_only.insert(hwnd);
+                    }
+                    let count = if fallback { 0 } else { count };
                     self.failed = Some(Failure {
                         hwnd,
                         count,
                         // The first retry is at once: most failures pass.
                         retry: Instant::now()
-                            + if count == 1 {
+                            + if count <= 1 {
                                 Duration::ZERO
                             } else {
                                 RETRY_AFTER
@@ -589,13 +644,35 @@ impl Worker {
             } else if !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
                 // SAFETY: as above.
                 self.stop_session(true);
-            } else if let Some(size) = game::client_size(hwnd) {
-                if size != s.game.size && size.0 > 0 && size.1 > 0 {
-                    // The game changed resolution: segments of different sizes
-                    // cannot be joined, so the ring starts over.
-                    let mut game = s.game.clone();
-                    game.size = size;
+            } else {
+                // Monitor capture records whatever is on screen, so it pauses
+                // while the game is not in front. Two ticks in a row, so that an
+                // overlay or notification taking focus briefly does not count.
+                let monitor = matches!(s.source, buffer::Source::Monitor { .. });
+                // SAFETY: no preconditions.
+                let front = unsafe { GetForegroundWindow() };
+                let away =
+                    monitor && front.0 as isize != hwnd && game::window_pid(front) != s.game.pid;
+                self.away = if away { self.away + 1 } else { 0 };
+                if self.away >= AWAY_TICKS {
+                    // The last seconds may show what replaced the game: leave
+                    // them out of replays.
+                    s.ring.cut.store(AWAY_TICKS + 1, Ordering::Relaxed);
+                    self.stop_session(true);
+                } else if monitor && game::monitor_of(hwnd).0 != s.monitor {
+                    // The game moved to another monitor: follow it.
+                    let game = s.game.clone();
                     self.start_session(game);
+                } else if let Some(size) = game::client_size(hwnd) {
+                    if size != s.game.size && size.0 > 0 && size.1 > 0 {
+                        // The game changed resolution: segments of different
+                        // sizes cannot be joined, so the ring starts over. A new
+                        // mode may make the monitor readable again.
+                        self.window_only.remove(&hwnd);
+                        let mut game = s.game.clone();
+                        game.size = size;
+                        self.start_session(game);
+                    }
                 }
             }
         }

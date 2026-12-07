@@ -8,6 +8,7 @@
 use std::path::Path;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -31,6 +32,9 @@ pub struct Game {
     pub name: String,
     /// Client area size in pixels; a change means the game changed resolution.
     pub size: (i32, i32),
+    /// Covers its whole monitor (fullscreen or borderless), rather than being a
+    /// listed game in a window.
+    pub fullscreen: bool,
 }
 
 /// Programs that fill the screen without being games.
@@ -95,7 +99,8 @@ pub fn detect(hwnd: HWND, own_pid: u32, games: &[String]) -> Option<Game> {
             .map(|f| f.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let listed = games.iter().any(|g| g.eq_ignore_ascii_case(&file));
-        if !listed && (NOT_GAMES.contains(&file.as_str()) || !fills_monitor(hwnd)) {
+        let fullscreen = fills_monitor(hwnd);
+        if !listed && (NOT_GAMES.contains(&file.as_str()) || !fullscreen) {
             return None;
         }
         let mut client = RECT::default();
@@ -114,8 +119,61 @@ pub fn detect(hwnd: HWND, own_pid: u32, games: &[String]) -> Option<Game> {
             pid,
             name,
             size,
+            fullscreen,
         })
     }
+}
+
+/// The DXGI adapter and output that show `hwnd`'s monitor, for Desktop
+/// Duplication; `None` if no output matches.
+pub fn monitor_output(hwnd: isize) -> Option<(u32, u32)> {
+    // SAFETY: COM-free DXGI enumeration; the interfaces are released on drop.
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for a in 0u32.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else {
+                break;
+            };
+            for o in 0u32.. {
+                let Ok(output) = adapter.EnumOutputs(o) else {
+                    break;
+                };
+                if output.GetDesc().is_ok_and(|d| d.Monitor == monitor) {
+                    return Some((a, o));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The monitor showing most of `hwnd`, as a handle value, and its size in
+/// pixels. Cheap enough to ask every second.
+pub fn monitor_of(hwnd: isize) -> (isize, (i32, i32)) {
+    // SAFETY: plain queries; the info struct is sized.
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let size = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let m = info.rcMonitor;
+            (m.right - m.left, m.bottom - m.top)
+        } else {
+            (0, 0)
+        };
+        (monitor.0 as isize, size)
+    }
+}
+
+/// The process that owns a window.
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: plain query on a window handle.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
 }
 
 /// The current client size of a game window, or `None` if it is gone or minimized.

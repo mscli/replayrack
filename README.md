@@ -27,14 +27,14 @@ Formats: mp4, mkv, webm, mov, avi.
 Turn it on from the replay button in the toolbar. It records the game in the foreground and saves the last minutes into `<library>/<game>/` with a hotkey (Alt+F10 by default; NVIDIA's overlay also uses it, so another key may be needed).
 
 - **Games.** A game is a window covering its monitor, or a program listed under `games`. Recording follows the game in the foreground and continues while another window is in front. Each game's footage is kept when switching, and a save joins it.
-- **Capture.** Windows Graphics Capture of the game window, with nothing loaded into the game, encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
+- **Capture.** Fullscreen games are recorded from their monitor (DXGI Desktop Duplication), which leaves the game's own path to the display untouched, so there is no added input latency; recording pauses while the game is not in front. Games in a window use window capture. Nothing is loaded into the game. Encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
 - **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
 - **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
 
 ### Cost
 
-Measured on an RTX 5090 with Overwatch at 2560x1440 (frame cap about 225 fps), recording at 60 fps, with PresentMon (two sessions of 35–40-second runs, alternating with and without recording; NVIDIA Instant Replay with its existing settings). Nothing runs while the recorder is off.
+Measured on an RTX 5090 with Overwatch at 2560x1440 (frame cap about 225 fps), recording at 60 fps, with PresentMon (two sessions of 35–40-second runs, alternating with and without recording; NVIDIA Instant Replay with its existing settings). These figures were taken with the earlier window capture; fullscreen games now use monitor capture, which also removes the input latency window capture added, and will be re-measured. Nothing runs while the recorder is off.
 
 | | Without recording | ReplayRack | NVIDIA Instant Replay |
 |---|---|---|---|
@@ -50,7 +50,7 @@ From the vendors' documentation; Medal's performance was not measured.
 
 | | ReplayRack | NVIDIA Instant Replay | Medal |
 |---|---|---|---|
-| Captures | The game window | The display | The game (own capture method; window capture optional) |
+| Captures | The game's monitor while the game is in front (a window for windowed games) | The display | The game (own capture method; window capture optional) |
 | Other windows | Not recorded | Recorded | Not recorded |
 | Game sound | Game process only | All system sound | Game process |
 | Microphone | Mixed into one track | Separate track available | Separate track available |
@@ -69,7 +69,7 @@ Not yet tested: HDR, games on a second monitor, anti-cheat systems other than Ov
 - `jwalk` for scanning, `notify` for watching, an index cache for instant start.
 - Thumbnails from the Explorer cache on Windows and ffmpeg on Linux, cached as WebP.
 - mpv over JSON IPC; the editor embeds mpv in a child window.
-- The recorder drives ffmpeg (`gfxcapture`) into a ring of 1-second segments, with WASAPI process loopback for sound.
+- The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows) into a ring of 1-second segments, with WASAPI process loopback for sound.
 
 ## Performance targets
 
