@@ -13,3 +13,4 @@ pub mod recorder;
 pub mod render;
 pub mod tray;
 pub mod ui;
+pub mod update;

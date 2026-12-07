@@ -70,9 +70,25 @@ pub struct App {
     notice: Option<(String, String)>,
     /// Whether ReplayRack starts with Windows; read once, written on change.
     start_with_windows: bool,
+    /// Checking for and installing updates, on request (background threads).
+    update: Arc<Mutex<UpdateState>>,
 }
 
 /// Replay lengths offered in the menu, in seconds.
+/// Where an update the user asked for stands.
+#[derive(Debug, Clone, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::Release),
+    /// Downloading, from 0 to 1.
+    Downloading(f32),
+    /// The new version is in place and starting; this one closes.
+    Restarting,
+    Failed(String),
+}
+
 const REPLAY_LENGTHS: &[(u32, &str)] = &[
     (30, "30 seconds"),
     (60, "1 minute"),
@@ -156,6 +172,7 @@ impl App {
             hotkey_text: config.recorder.hotkey.clone(),
             notice: None,
             start_with_windows: crate::autostart::enabled(),
+            update: Arc::new(Mutex::new(UpdateState::Idle)),
             recorder,
             replay: None,
             roots_text: join_roots(&config.roots),
@@ -453,7 +470,7 @@ impl App {
 
             ui.separator();
             ui.label("Folders");
-            let reserved = if Recorder::supported() { 400.0 } else { 160.0 };
+            let reserved = if Recorder::supported() { 470.0 } else { 230.0 };
             let roots = egui::TextEdit::singleline(&mut self.roots_text)
                 .id(roots_id())
                 .hint_text("Library folder (separate several with ;)  Ctrl+L")
@@ -464,6 +481,8 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.version_menu(ui);
+                ui.separator();
                 let shown: usize = self.view.groups.iter().map(|g| g.items.len()).sum();
                 ui.weak(format!("{shown} / {} clips", self.index.clips.len()));
                 if Recorder::supported() {
@@ -472,6 +491,110 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The version, as a button whose menu checks for and installs updates.
+    /// Nothing is checked unless the user asks.
+    fn version_menu(&mut self, ui: &mut egui::Ui) {
+        let state = self
+            .update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if state == UpdateState::Restarting {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        let label = match &state {
+            UpdateState::Available(r) => egui::RichText::new(format!("Update to {}", r.version))
+                .color(ui.visuals().hyperlink_color),
+            _ => egui::RichText::new(format!("v{version}")).color(ui.visuals().weak_text_color()),
+        };
+        let (mut check, mut install) = (false, None);
+        ui.menu_button(label, |ui| {
+            ui.weak(format!("ReplayRack {version}"));
+            ui.separator();
+            match &state {
+                UpdateState::Checking => {
+                    ui.weak("Checking for updates\u{2026}");
+                }
+                UpdateState::Available(r) => {
+                    if ui
+                        .button(format!("Update to {} and restart", r.version))
+                        .clicked()
+                    {
+                        install = Some(r.clone());
+                        ui.close();
+                    }
+                }
+                UpdateState::Downloading(p) => {
+                    ui.weak(format!("Downloading the update\u{2026} {:.0} %", p * 100.0));
+                }
+                UpdateState::Restarting => {
+                    ui.weak("Restarting\u{2026}");
+                }
+                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed(_) => {
+                    if ui.button("Check for updates").clicked() {
+                        check = true;
+                    }
+                    match &state {
+                        UpdateState::UpToDate => {
+                            ui.weak("This is the latest version");
+                        }
+                        UpdateState::Failed(e) => {
+                            ui.weak(e.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        if check {
+            self.start_update_job(
+                ui.ctx(),
+                UpdateState::Checking,
+                |_| match crate::update::check() {
+                    Ok(Some(r)) => UpdateState::Available(r),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(e),
+                },
+            );
+        }
+        if let Some(release) = install {
+            self.start_update_job(ui.ctx(), UpdateState::Downloading(0.0), move |report| {
+                let installed = crate::update::install(&release, |p| {
+                    report(UpdateState::Downloading(p));
+                })
+                .and_then(|exe| crate::update::restart(&exe));
+                match installed {
+                    Ok(()) => UpdateState::Restarting,
+                    Err(e) => UpdateState::Failed(e),
+                }
+            });
+        }
+    }
+
+    /// Runs `job` on a thread, starting in `first`; the job may report states
+    /// while it runs, and its result is the final state.
+    fn start_update_job(
+        &self,
+        ctx: &egui::Context,
+        first: UpdateState,
+        job: impl FnOnce(&dyn Fn(UpdateState)) -> UpdateState + Send + 'static,
+    ) {
+        *self.update.lock().unwrap_or_else(|e| e.into_inner()) = first;
+        let shared = self.update.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("update".into())
+            .spawn(move || {
+                let set = |s: UpdateState| {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = s;
+                    ctx.request_repaint();
+                };
+                let last = job(&set);
+                set(last);
+            });
     }
 
     /// The recorder's state as a button that opens a menu: on and off, saving, and

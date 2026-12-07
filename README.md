@@ -17,6 +17,7 @@ Windows is the primary platform; Linux is supported (without the recorder).
 | Context menu | Edit, open in mpv, show in folder, copy (as files, to paste into a chat or folder), copy path, rename, move to Recycle Bin |
 | Hover preview | Optional scrubbing through frames while hovering |
 | Replay recorder | Windows. Keeps the last minutes of the game and saves them with a hotkey (see below) |
+| Updates | The version button (top right) checks for a new release on request, then downloads it, verifies its checksum and restarts into it. Nothing is checked otherwise |
 
 Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), Enter (save), Esc (close).
 

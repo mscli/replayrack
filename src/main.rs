@@ -5,6 +5,8 @@ use replayrack::ui::native;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = replayrack::app::STARTED.set(std::time::Instant::now());
+    // Started by an update: let the old version exit first, then remove it.
+    replayrack::update::finish_update();
     // Running in the tray already: show that window instead of a second recorder.
     if replayrack::tray::open_running() {
         return Ok(());
