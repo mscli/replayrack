@@ -379,6 +379,7 @@ impl App {
                         src: path.clone(),
                         range: None,
                         limit,
+                        drop_mic: false,
                     };
                     let saving = crate::export::start(job, ctx.clone());
                     self.exports.push((file_name(&path), saving));
@@ -961,6 +962,11 @@ impl App {
                     mode_changed = true;
                 }
                 EditorEvent::Saved(_) => {}
+                EditorEvent::ExportDiscord(job) => {
+                    let name = file_name(&job.src);
+                    let saving = crate::export::start(job, ui.ctx().clone());
+                    self.exports.push((name, saving));
+                }
             }
         }
         if mode_changed {

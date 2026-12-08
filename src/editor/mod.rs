@@ -78,6 +78,8 @@ pub enum EditorEvent {
     ModeChanged(SaveMode),
     /// A cut was saved (the watcher adds it to the library).
     Saved(PathBuf),
+    /// Export the in/out range (the whole clip when untrimmed) for Discord.
+    ExportDiscord(crate::export::ExportJob),
 }
 
 /// The editor's native video window, as reported by the runner.
@@ -134,6 +136,8 @@ struct Session {
     /// A second audio track (the recorder's microphone track), heard and saved
     /// while `mic_on`.
     has_mic: bool,
+    /// Upload limit picked from the Discord button this frame.
+    export: Option<u64>,
     mic_on: bool,
     /// What mpv was last told about mixing the microphone in.
     mix_sent: Option<bool>,
@@ -363,6 +367,14 @@ impl Editor {
                 if let Some(m) = s.controls(ui, controls, mode, &ctx) {
                     events.push(EditorEvent::ModeChanged(m));
                 }
+                if let Some(limit) = s.export.take() {
+                    events.push(EditorEvent::ExportDiscord(crate::export::ExportJob {
+                        src: s.path.clone(),
+                        range: s.trim.is_trimmed().then_some((s.trim.start, s.trim.end)),
+                        limit,
+                        drop_mic: s.has_mic && !s.mic_on,
+                    }));
+                }
                 s.track(ui, track_area, ppp, mode, &self.thumb_dir, &ctx);
                 s.footer(ui, footer, mode);
             });
@@ -430,6 +442,7 @@ impl Session {
             keyframe_rx: Some(rx),
             marks: Vec::new(),
             has_mic: false,
+            export: None,
             mic_on: true,
             mix_sent: None,
             keyframe_cancel,
@@ -893,6 +906,38 @@ impl Session {
                 }
                 stats_right = r.left() - 16.0;
             }
+
+            // Export for Discord: the in/out range, re-encoded to fit a limit.
+            let r = Rect::from_min_max(
+                Pos2::new(stats_right + 4.0 - 76.0, cy - 15.0),
+                Pos2::new(stats_right + 4.0, cy + 15.0),
+            );
+            let resp = ui
+                .interact(r, egui::Id::unique("editor-discord"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Export the in/out range to fit a Discord upload limit");
+            let painter = ui.painter();
+            painter.rect_filled(
+                r,
+                CornerRadius::same(6),
+                if resp.hovered() { BUTTON_HOVER } else { BUTTON },
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Discord",
+                FontId::proportional(13.5),
+                TEXT,
+            );
+            egui::Popup::menu(&resp).show(|ui| {
+                for (size, bytes) in crate::export::LIMITS {
+                    if ui.button(size).clicked() {
+                        self.export = Some(bytes);
+                        ui.close();
+                    }
+                }
+            });
+            stats_right = r.left() - 16.0;
 
             // In, out and length, centred in the space left.
             let start = self.effective_start(mode);
