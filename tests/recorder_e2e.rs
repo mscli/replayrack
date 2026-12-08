@@ -29,13 +29,18 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, SetForegroundWindow, SetProcessDPIAware, ShowWindow,
-    SwitchToThisWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    GetForegroundWindow, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE,
 };
 
 /// Recording frame rate; the game's code advances `TICKS / FPS` per frame.
@@ -158,6 +163,8 @@ impl Rec {
             // Hosted runners have no sound device.
             game_audio: false,
             hotkey: "Ctrl+Alt+Shift+F12".into(),
+            // Off unless a test sets one: an installed ReplayRack holds the default.
+            bookmark_hotkey: String::new(),
             save_sound: false,
             games: games.iter().map(|g| g.to_string()).collect(),
             ..Settings::default()
@@ -650,18 +657,27 @@ fn hevc_microphone_track_and_bookmark() {
 /// starts at the desktop origin): the bars are read there, and a full 4K grab
 /// is too slow for the frame rate.
 fn primary_monitor_area() -> Vec<String> {
-    // SAFETY: plain queries; DPI aware, so the size is in pixels as gdigrab's.
-    let (w, h) = unsafe {
-        let _ = SetProcessDPIAware();
-        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    // SAFETY: plain queries. Per-monitor DPI aware, so the rectangle is in the
+    // physical pixels gdigrab uses, whatever the scaling of each monitor.
+    let m = unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            &mut info,
+        );
+        info.rcMonitor
     };
     let band = 96;
     vec![
         "-offset_x".into(),
-        "0".into(),
+        m.left.to_string(),
         "-offset_y".into(),
-        (h / 2 - band / 2).to_string(),
+        ((m.top + m.bottom) / 2 - band / 2).to_string(),
         "-video_size".into(),
-        format!("{w}x{band}"),
+        format!("{}x{band}", m.right - m.left),
     ]
 }
