@@ -11,7 +11,8 @@ fn main() {
             res.set("ProductName", "ReplayRack");
             res.set("FileDescription", "ReplayRack");
             res.set("OriginalFilename", "replayrack.exe");
-            if let Err(e) = res.compile() {
+            // Only the app: the test game in examples/ must not pass for it.
+            if let Err(e) = res.compile_for("replayrack") {
                 println!("cargo:warning=failed to embed Windows resources: {e}");
             }
         }
