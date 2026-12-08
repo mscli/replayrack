@@ -35,6 +35,8 @@ pub enum UiAction {
     CopyFile(Vec<u32>),
     /// Copy the paths, one per line.
     CopyPath(Vec<u32>),
+    /// Re-encode to fit a Discord upload limit (bytes), then copy the result.
+    ExportDiscord(u32, u64),
     /// Start inline rename (F2).
     BeginRename(u32),
     Rename {

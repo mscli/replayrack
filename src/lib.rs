@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod clipboard;
 pub mod config;
 pub mod editor;
+pub mod export;
 pub mod library;
 pub mod media;
 pub mod model;

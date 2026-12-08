@@ -62,6 +62,8 @@ pub struct App {
     cache_saved: Instant,
     /// The clip editor, made on first use.
     editor: Option<Editor>,
+    /// Exports for Discord in progress: the source's name and the job.
+    exports: Vec<(String, crate::editor::cut::Saving)>,
     /// The replay recorder while it is on, and what it last reported.
     recorder: Option<Recorder>,
     replay: Option<recorder::State>,
@@ -200,6 +202,7 @@ impl App {
             cache_dirty: false,
             cache_saved: Instant::now(),
             editor: None,
+            exports: Vec::new(),
         }
     }
 
@@ -356,6 +359,17 @@ impl App {
                     }
                 };
                 self.message = Some((msg, Instant::now()));
+            }
+            UiAction::ExportDiscord(id, limit) => {
+                if let Some(path) = self.path_of(id) {
+                    let job = crate::export::ExportJob {
+                        src: path.clone(),
+                        range: None,
+                        limit,
+                    };
+                    let saving = crate::export::start(job, ctx.clone());
+                    self.exports.push((file_name(&path), saving));
+                }
             }
             UiAction::CopyPath(ids) => {
                 let paths: Vec<String> = ids
@@ -775,6 +789,7 @@ impl App {
                 self.message = Some((msg, Instant::now()));
             }
         }
+        self.poll_exports();
         if let Some((msg, at)) = &self.message {
             if at.elapsed() < Duration::from_secs(8) {
                 let msg = msg.clone();
@@ -911,6 +926,43 @@ impl App {
             },
             can_save: game.is_some(),
         })
+    }
+
+    /// Reports exports for Discord: progress while running; when done, the new
+    /// file goes on the clipboard, ready to paste into a chat.
+    fn poll_exports(&mut self) {
+        let mut running = None;
+        let mut message = None;
+        self.exports.retain(|(name, saving)| match saving.poll() {
+            None => {
+                running = Some((name.clone(), saving.progress()));
+                true
+            }
+            Some(Ok(path)) => {
+                let mb = std::fs::metadata(&path).map_or(0, |m| m.len()) as f64 / 1e6;
+                let new = file_name(&path);
+                message = Some(match crate::clipboard::copy_files(std::slice::from_ref(&path)) {
+                    Ok(()) => format!(
+                        "Exported \u{201c}{new}\u{201d} ({mb:.1} MB) and copied; paste it into Discord"
+                    ),
+                    Err(_) => format!("Exported \u{201c}{new}\u{201d} ({mb:.1} MB)"),
+                });
+                false
+            }
+            Some(Err(e)) => {
+                message = Some(format!("{name} was not exported: {e}"));
+                false
+            }
+        });
+        if let Some((name, p)) = running {
+            message = Some(format!(
+                "Exporting {name} for Discord\u{2026} {:.0} %",
+                p * 100.0
+            ));
+        }
+        if let Some(msg) = message {
+            self.message = Some((msg, Instant::now()));
+        }
     }
 
     pub fn take_notice(&mut self) -> Option<(String, String)> {

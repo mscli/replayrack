@@ -38,9 +38,21 @@ pub fn clip_menu(ui: &mut egui::Ui, clip: &Clip, targets: &[u32], actions: &mut 
         ui.separator();
     }
     for (label, action) in items {
+        // After Copy path: sharing.
+        let share = targets.len() <= 1 && label == "Copy path";
         if ui.button(label).clicked() {
             actions.push(action);
             ui.close();
+        }
+        if share {
+            ui.menu_button("Export for Discord", |ui| {
+                for (size, bytes) in crate::export::LIMITS {
+                    if ui.button(size).clicked() {
+                        actions.push(UiAction::ExportDiscord(id, bytes));
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 }

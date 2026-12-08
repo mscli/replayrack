@@ -14,7 +14,8 @@ Windows is the primary platform; Linux is supported (without the recorder).
 | Grid | Thumbnail, name, duration, size and date; collapsible groups; sorting by date, name, size or duration (by date, the game with the newest clip comes first); fuzzy search |
 | Quick editor | Enter or double-click. Set in and out points and save `<name> (cut).<ext>` next to the source, which is never modified. Fast mode copies streams from the nearest keyframe; precise mode re-encodes the video for a frame-exact cut |
 | mpv | Ctrl+Enter or middle-click opens a clip in a reused mpv instance |
-| Context menu | Edit, open in mpv, show in folder, copy (as files, to paste into a chat or folder), copy path, rename, move to Recycle Bin |
+| Context menu | Edit, open in mpv, show in folder, copy (as files, to paste into a chat or folder), copy path, export for Discord, rename, move to Recycle Bin |
+| Export for Discord | Re-encodes a clip to fit 10, 50 or 500 MB as `<name> (discord).mp4` next to it, lowering resolution and frame rate only when needed, and copies it to paste into a chat |
 | Hover preview | Optional scrubbing through frames while hovering |
 | Replay recorder | Windows. Keeps the last minutes of the game and saves them with a hotkey (see below) |
 | Updates | The version button (top right) checks for a new release on request, then downloads it, verifies its checksum and restarts into it. Nothing is checked otherwise |

@@ -82,19 +82,30 @@ impl Encoder {
 /// `<stem> (cut).<ext>`, then `(cut 2)`, `(cut 3)`, ... : the first name for which
 /// `exists` is false.
 pub fn output_path(src: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip".into());
     let ext = src
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_else(|| "mp4".into());
+    labelled_path(src, "cut", &ext, exists)
+}
+
+/// `<stem> (<label>).<ext>`, then `(<label> 2)`, ... : the first name for which
+/// `exists` is false.
+pub fn labelled_path(
+    src: &Path,
+    label: &str,
+    ext: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".into());
     for n in 1u32.. {
         let suffix = if n == 1 {
-            "cut".to_owned()
+            label.to_owned()
         } else {
-            format!("cut {n}")
+            format!("{label} {n}")
         };
         let candidate = src.with_file_name(format!("{stem} ({suffix}).{ext}"));
         if !exists(&candidate) {
@@ -292,20 +303,34 @@ impl Drop for Saving {
 /// Starts saving `job` on a new thread; `ctx` is woken for progress (at most 10
 /// times a second) and when done.
 pub fn save(job: SaveJob, ctx: egui::Context) -> Saving {
+    let mode = job.mode;
+    spawn("cut", mode, ctx.clone(), move |progress, cancel| {
+        run(&job, progress, cancel, &ctx)
+    })
+}
+
+/// Runs `work` on a new thread named `name` as a [`Saving`]: `work` reports its
+/// progress in thousandths and stops when the flag is set. `ctx` is woken when
+/// it is done.
+pub fn spawn(
+    name: &str,
+    mode: SaveMode,
+    ctx: egui::Context,
+    work: impl FnOnce(&AtomicU32, &AtomicBool) -> Result<PathBuf, String> + Send + 'static,
+) -> Saving {
     let progress = Arc::new(AtomicU32::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, result) = crossbeam_channel::bounded(1);
-    let mode = job.mode;
     {
         let (progress, cancel) = (progress.clone(), cancel.clone());
         std::thread::Builder::new()
-            .name("cut".into())
+            .name(name.into())
             .spawn(move || {
-                let r = run(&job, &progress, &cancel, &ctx);
+                let r = work(&progress, &cancel);
                 let _ = tx.send(r);
                 ctx.request_repaint();
             })
-            .expect("spawn cut thread");
+            .expect("spawn save thread");
     }
     Saving {
         progress,
@@ -361,7 +386,9 @@ fn run(
         }
     };
     let finished = match result {
-        Ok(()) if std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) => place(&tmp, &job.src),
+        Ok(()) if std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) => {
+            place(&tmp, || output_path(&job.src, Path::exists))
+        }
         Ok(()) => Err("ffmpeg produced no output".to_owned()),
         Err((RunError::Cancelled, _)) => Err("Cancelled".to_owned()),
         Err((_, msg)) if msg.is_empty() => Err("ffmpeg failed (is it installed?)".to_owned()),
@@ -373,12 +400,12 @@ fn run(
     finished
 }
 
-/// Moves the finished temporary file to the first free cut name without ever
-/// replacing a file: a hard link fails if the name is taken. Volumes without hard
-/// links fall back to a checked rename.
-fn place(tmp: &Path, src: &Path) -> Result<PathBuf, String> {
+/// Moves the finished temporary file to the first free name from `name` without
+/// ever replacing a file: a hard link fails if the name is taken. Volumes without
+/// hard links fall back to a checked rename.
+pub fn place(tmp: &Path, name: impl Fn() -> PathBuf) -> Result<PathBuf, String> {
     for _ in 0..100 {
-        let out = output_path(src, Path::exists);
+        let out = name();
         match std::fs::hard_link(tmp, &out) {
             Ok(()) => {
                 let _ = std::fs::remove_file(tmp);
@@ -391,7 +418,7 @@ fn place(tmp: &Path, src: &Path) -> Result<PathBuf, String> {
                 }
                 return std::fs::rename(tmp, &out)
                     .map(|()| out)
-                    .map_err(|e| format!("Could not save the cut: {e}"));
+                    .map_err(|e| format!("Could not save the file: {e}"));
             }
         }
     }
@@ -543,7 +570,7 @@ mod tests {
         std::fs::write(dir.path().join("clip (cut).mp4"), b"older cut").unwrap();
         let tmp = temp_path(&dir.path().join("clip (cut 2).mp4"));
         std::fs::write(&tmp, b"new cut").unwrap();
-        let out = place(&tmp, &src).unwrap();
+        let out = place(&tmp, || output_path(&src, Path::exists)).unwrap();
         assert_eq!(out, dir.path().join("clip (cut 2).mp4"));
         assert_eq!(std::fs::read(&out).unwrap(), b"new cut");
         assert_eq!(
