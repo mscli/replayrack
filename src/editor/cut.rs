@@ -212,6 +212,33 @@ pub fn precise_args(
     args
 }
 
+/// `args` (from [`fast_args`] or [`precise_args`]) without the second audio
+/// track: an exclusion after the last `-map`.
+pub fn without_mic(mut args: Vec<OsString>) -> Vec<OsString> {
+    if let Some(i) = args.iter().rposition(|a| a == "-map") {
+        args.splice(i + 2..i + 2, ["-map".into(), "-0:a:1?".into()]);
+    }
+    args
+}
+
+/// Whether the second audio track of `src` is the recorder's microphone track
+/// (named so); other clips with several tracks (languages, say) are left alone.
+pub fn has_mic_track(src: &Path, cancel: &AtomicBool) -> bool {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-select_streams", "a:1"])
+        .args(["-show_entries", "stream_tags", "-of", "csv=p=0"])
+        .arg(src);
+    run_cancellable(&mut cmd, Some(cancel))
+        .is_ok_and(|out| is_mic_tags(&String::from_utf8_lossy(&out)))
+}
+
+/// ffprobe's tag values for one track, comma-separated: does one name the
+/// microphone?
+fn is_mic_tags(text: &str) -> bool {
+    text.split([',', '\n', '\r'])
+        .any(|v| v.trim() == "Microphone")
+}
+
 /// Output time in seconds from one `-progress` line (`out_time_us=...`).
 pub fn parse_progress(line: &str) -> Option<f64> {
     let (key, value) = line.trim().split_once('=')?;
@@ -266,6 +293,8 @@ pub struct SaveJob {
     pub start: f64,
     pub end: f64,
     pub mode: SaveMode,
+    /// Leaves out the second audio track (the recorder's microphone track).
+    pub drop_mic: bool,
 }
 
 /// A running save: progress, cancellation and the result.
@@ -380,11 +409,18 @@ fn run(
             }
         })
     };
+    let mic = |args: Vec<OsString>| {
+        if job.drop_mic {
+            without_mic(args)
+        } else {
+            args
+        }
+    };
     let result = match job.mode {
-        SaveMode::Fast => encode(fast_args(&job.src, job.start, job.end, &tmp, format)),
+        SaveMode::Fast => encode(mic(fast_args(&job.src, job.start, job.end, &tmp, format))),
         SaveMode::Precise => {
             let best = best_encoder();
-            let args = |e| precise_args(&job.src, job.start, job.end, &tmp, format, e);
+            let args = |e| mic(precise_args(&job.src, job.start, job.end, &tmp, format, e));
             match encode(args(best)) {
                 // A hardware encoder that passed the probe can still refuse a stream
                 // (size, pixel format): fall back to the software encoder.
@@ -564,6 +600,41 @@ mod tests {
     }
 
     #[test]
+    fn microphone_track_tags() {
+        assert!(is_mic_tags("und,Microphone,Microphone\r\n"));
+        assert!(!is_mic_tags("eng,English\n"));
+        assert!(!is_mic_tags(""));
+    }
+
+    #[test]
+    fn microphone_left_out() {
+        let fast = strings(without_mic(fast_args(
+            Path::new("in.mp4"),
+            0.0,
+            1.0,
+            Path::new("o"),
+            "mp4",
+        )));
+        assert!(
+            fast.join(" ")
+                .contains("-map 0 -map -0:d? -map -0:a:1? -c copy"),
+            "{fast:?}"
+        );
+        let precise = strings(without_mic(precise_args(
+            Path::new("in.mp4"),
+            0.0,
+            1.0,
+            Path::new("o"),
+            "mp4",
+            Encoder::X264,
+        )));
+        assert!(
+            precise.join(" ").contains("-map 0:a? -map -0:a:1? -c:v"),
+            "{precise:?}"
+        );
+    }
+
+    #[test]
     fn precise_arguments() {
         let args = strings(precise_args(
             Path::new("in.mkv"),
@@ -666,6 +737,7 @@ mod tests {
                     start: 2.0,
                     end: 5.0,
                     mode,
+                    drop_mic: false,
                 },
                 ctx.clone(),
             );

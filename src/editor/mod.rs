@@ -108,6 +108,9 @@ pub struct Editor {
     background: Vec<Saving>,
 }
 
+/// Keyframes, bookmarks and whether there is a microphone track.
+type Probed = (Vec<f64>, Vec<f64>, bool);
+
 /// One open clip. Dropping it stops everything it started.
 struct Session {
     id: u32,
@@ -123,10 +126,17 @@ struct Session {
     seek: Option<(f64, Instant)>,
     drag: Option<Drag>,
     keyframes: Vec<f64>,
-    /// Keyframes and bookmarks, probed in the background.
-    keyframe_rx: Option<crossbeam_channel::Receiver<(Vec<f64>, Vec<f64>)>>,
+    /// Keyframes, bookmarks and whether there is a microphone track, probed in
+    /// the background.
+    keyframe_rx: Option<crossbeam_channel::Receiver<Probed>>,
     /// Bookmark times (the clip's chapters), for M and Shift+M.
     marks: Vec<f64>,
+    /// A second audio track (the recorder's microphone track), heard and saved
+    /// while `mic_on`.
+    has_mic: bool,
+    mic_on: bool,
+    /// What mpv was last told about mixing the microphone in.
+    mix_sent: Option<bool>,
     keyframe_cancel: Arc<AtomicBool>,
     strip: Option<StripLoader>,
     texture: Option<(StripSpec, TextureHandle)>,
@@ -394,7 +404,8 @@ impl Session {
                 .name("keyframes".into())
                 .spawn(move || {
                     let keyframes = cut::keyframes(&path, &cancel);
-                    let _ = tx.send((keyframes, cut::bookmarks(&path, &cancel)));
+                    let marks = cut::bookmarks(&path, &cancel);
+                    let _ = tx.send((keyframes, marks, cut::has_mic_track(&path, &cancel)));
                     ctx.request_repaint();
                 })
                 .expect("spawn keyframe probe");
@@ -418,6 +429,9 @@ impl Session {
             keyframes: Vec::new(),
             keyframe_rx: Some(rx),
             marks: Vec::new(),
+            has_mic: false,
+            mic_on: true,
+            mix_sent: None,
             keyframe_cancel,
             strip: None,
             texture: None,
@@ -455,9 +469,10 @@ impl Session {
     /// Takes in what the workers and mpv reported.
     fn update(&mut self) {
         if let Some(rx) = &self.keyframe_rx {
-            if let Ok((k, marks)) = rx.try_recv() {
+            if let Ok((k, marks, mic)) = rx.try_recv() {
                 self.keyframes = k;
                 self.marks = marks;
+                self.has_mic = mic;
                 self.keyframe_rx = None;
             }
         }
@@ -492,6 +507,10 @@ impl Session {
         if st.connected && self.loop_sent != Some(want) {
             self.loop_sent = Some(want);
             self.send(Cmd::Loop(want));
+        }
+        if st.connected && self.has_mic && self.mix_sent != Some(self.mic_on) {
+            self.mix_sent = Some(self.mic_on);
+            self.send(Cmd::MixAudio(self.mic_on));
         }
     }
 
@@ -554,7 +573,9 @@ impl Session {
         if self.saving.is_some() {
             return;
         }
-        if !self.trim.is_trimmed() {
+        // Leaving the microphone out is a change too, without a trim.
+        let drop_mic = self.has_mic && !self.mic_on;
+        if !self.trim.is_trimmed() && !drop_mic {
             self.notify("Set an in or out point first (I and O).", true);
             return;
         }
@@ -565,6 +586,7 @@ impl Session {
                 start: self.trim.start,
                 end: self.trim.end,
                 mode,
+                drop_mic,
             },
             ctx.clone(),
         ));
@@ -838,6 +860,40 @@ impl Session {
                 }
             }
 
+            // Microphone track: heard and saved, or left out.
+            let mut stats_right = seg.left() - 16.0;
+            if self.has_mic {
+                let r = Rect::from_min_max(
+                    Pos2::new(seg.left() - 12.0 - 64.0, cy - 15.0),
+                    Pos2::new(seg.left() - 12.0, cy + 15.0),
+                );
+                let resp = ui
+                    .interact(r, egui::Id::unique("editor-mic"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if self.mic_on {
+                        "Microphone track on: heard and saved. Click to leave it out"
+                    } else {
+                        "Microphone track off: not heard, left out of the cut"
+                    });
+                let painter = ui.painter();
+                painter.rect_filled(
+                    r,
+                    CornerRadius::same(6),
+                    if resp.hovered() { BUTTON_HOVER } else { BUTTON },
+                );
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    if self.mic_on { "Mic on" } else { "Mic off" },
+                    FontId::proportional(13.5),
+                    if self.mic_on { TEXT } else { WEAK },
+                );
+                if resp.clicked() {
+                    self.mic_on = !self.mic_on;
+                }
+                stats_right = r.left() - 16.0;
+            }
+
             // In, out and length, centred in the space left.
             let start = self.effective_start(mode);
             let stats = [
@@ -846,7 +902,7 @@ impl Session {
                 ("Length", trim::length_label(start, self.trim.end)),
             ];
             let left = play.right() + 170.0;
-            let right = seg.left() - 16.0;
+            let right = stats_right;
             let painter = ui.painter();
             let label_font = FontId::proportional(12.0);
             let value_font = FontId::proportional(14.0);

@@ -144,12 +144,14 @@ fn encoder_args(encoder: Encoder, kbps: u32) -> Vec<String> {
 }
 
 /// ffmpeg arguments for `start..end` of `src` encoded by `plan` into `out`.
+/// With `mic`, the recorder's microphone track is mixed into the game sound.
 pub fn args(
     src: &Path,
     start: f64,
     end: f64,
     plan: &Plan,
     encoder: Encoder,
+    mic: bool,
     out: &Path,
 ) -> Vec<OsString> {
     let secs = |t: f64| format!("{:.3}", t.max(0.0));
@@ -169,7 +171,17 @@ pub fn args(
     }
     args.push(src.as_os_str().to_owned());
     // Discord plays the first audio track only.
-    for a in ["-map", "0:v:0", "-map", "0:a:0?"] {
+    let audio: &[&str] = if mic {
+        &[
+            "-filter_complex",
+            "[0:a:0][0:a:1]amix=inputs=2:normalize=0[a]",
+            "-map",
+            "[a]",
+        ]
+    } else {
+        &["-map", "0:a:0?"]
+    };
+    for a in ["-map", "0:v:0"].iter().chain(audio) {
         args.push(a.into());
     }
     let mut filters = Vec::new();
@@ -238,6 +250,7 @@ fn run(
         ..info
     };
     let mut plan = plan(&src, job.limit)?;
+    let mic = cut::has_mic_track(&job.src, cancel);
     // Numbered: two exports of one clip at once must not share a file.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -250,7 +263,7 @@ fn run(
             progress.store(0, Ordering::Relaxed);
             let mut woke = std::time::Instant::now();
             let mut cmd = Command::new("ffmpeg");
-            cmd.args(args(&job.src, start, end, &plan, encoder, &tmp));
+            cmd.args(args(&job.src, start, end, &plan, encoder, mic, &tmp));
             let ran = run_streaming(&mut cmd, cancel, |line| {
                 if let Some(t) = cut::parse_progress(line) {
                     let f = (t / src.seconds).clamp(0.0, 1.0);
@@ -422,22 +435,32 @@ mod tests {
             height: Some(720),
             fps: Some(30),
         };
-        let a: Vec<String> = args(
-            Path::new("in.mkv"),
-            1.0,
-            5.0,
-            &p,
-            Encoder::X264,
-            Path::new("out"),
-        )
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-        let joined = a.join(" ");
+        let line = |mic| {
+            args(
+                Path::new("in.mkv"),
+                1.0,
+                5.0,
+                &p,
+                Encoder::X264,
+                mic,
+                Path::new("out"),
+            )
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        let joined = line(false);
         assert!(joined.contains("-vf scale=-2:720,fps=30"), "{joined}");
         assert!(joined.contains("-b:v 1000k -maxrate 1500k"), "{joined}");
         assert!(joined.contains("-b:a 96k"), "{joined}");
         assert!(joined.contains("-map 0:a:0?"), "{joined}");
+        let mixed = line(true);
+        assert!(
+            mixed.contains("amix=inputs=2:normalize=0[a] -map [a]"),
+            "{mixed}"
+        );
+        assert!(!mixed.contains("0:a:0?"), "{mixed}");
     }
 }
 
@@ -575,6 +598,91 @@ mod real {
             10_000_000,
             3.0,
         );
+    }
+
+    /// A replay with the microphone on its own track exports as one track with
+    /// both: the game at 440 Hz, the microphone at 880 Hz.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn export_mixes_the_microphone_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("mic.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=30:d=3",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=880:d=3",
+            ])
+            .args([
+                "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-c:a", "aac",
+            ])
+            .args([
+                "-metadata:s:a:1",
+                "title=Microphone",
+                "-metadata:s:a:1",
+                "handler_name=Microphone",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let out = export(&src, None, 10_000_000).unwrap();
+        let tracks = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&tracks.stdout)
+                .trim()
+                .lines()
+                .count(),
+            1
+        );
+        let level = |f: u32| -> f64 {
+            let o = Command::new("ffmpeg")
+                .args(["-v", "info", "-i"])
+                .arg(&out)
+                .args([
+                    "-af",
+                    &format!("bandpass=f={f}:w=50,volumedetect"),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .find_map(|l| l.split("mean_volume:").nth(1))
+                .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
+                .unwrap_or(-91.0)
+        };
+        let (game, mic) = (level(440), level(880));
+        println!("game {game} dB, microphone {mic} dB");
+        assert!(game > -40.0 && mic > -40.0);
     }
 
     /// Two exports of one clip at once each make a whole file of their own.

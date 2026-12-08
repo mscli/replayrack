@@ -161,6 +161,8 @@ struct Ring {
     origin_us: u64,
     /// Bookmarks, in stream seconds.
     marks: Mutex<Vec<f64>>,
+    /// The microphone is on its own audio track.
+    mic_track: bool,
 }
 
 impl Ring {
@@ -427,6 +429,7 @@ impl Worker {
             || old.seconds != self.settings.seconds
             || old.game_audio != self.settings.game_audio
             || old.microphone != self.settings.microphone
+            || old.separate_microphone != self.settings.separate_microphone
             || old.full_volume != self.settings.full_volume;
         if capture_changed {
             // Footage in the old format cannot join the new.
@@ -482,6 +485,9 @@ impl Worker {
             return;
         }
         let audio = self.settings.game_audio || self.settings.microphone;
+        let mic_track = self.settings.separate_microphone
+            && self.settings.game_audio
+            && self.settings.microphone;
         // Stream time zero on both clocks: wall time for ffmpeg's frame stamps,
         // the performance counter for the audio packets.
         let (origin_us, origin_ticks) = (wall_us(), ticks_now());
@@ -508,6 +514,7 @@ impl Worker {
             cut: AtomicU32::new(0),
             origin_us,
             marks: Mutex::new(Vec::new()),
+            mic_track,
         });
         let capture = Capture {
             origin_us,
@@ -516,6 +523,7 @@ impl Worker {
             seconds: self.settings.seconds.clamp(10, 3600),
             encoder: cut::best_encoder(),
             audio,
+            mic_track,
             dir: dir.clone(),
         };
         let log = std::fs::File::create(dir.join("ffmpeg.log")).ok();
@@ -566,7 +574,13 @@ impl Worker {
                     sources.push(shared);
                 }
             }
-            threads.push(spawn_writer(stdin, sources, stop.clone(), origin_ticks));
+            threads.push(spawn_writer(
+                stdin,
+                sources,
+                mic_track,
+                stop.clone(),
+                origin_ticks,
+            ));
         }
         self.report.send(Event::State(State::Recording {
             game: game.name.clone(),
@@ -810,9 +824,12 @@ unsafe extern "system" fn on_foreground(
 
 /// Feeds the mixed audio to ffmpeg at the real-time rate until stopped or ffmpeg
 /// exits.
+/// Mixes the audio sources into ffmpeg's stdin. With `split`, the first source
+/// (the game) and the second (the microphone) stay apart, side by side.
 fn spawn_writer(
     mut stdin: std::process::ChildStdin,
     sources: Vec<Shared>,
+    split: bool,
     stop: Arc<AtomicBool>,
     origin: u64,
 ) -> JoinHandle<()> {
@@ -820,22 +837,35 @@ fn spawn_writer(
         .name("audio-mix".into())
         .spawn(move || {
             // Stream position zero is `origin`, the instant the frames are stamped
-            // from; packets are placed by their capture times.
-            let mut mixer = Mixer::new(origin, SAMPLE_RATE, CHANNELS, 0);
+            // from; packets are placed by their capture times. One mixer per
+            // track.
+            let tracks = if split { 2 } else { 1 };
+            let mut mixers: Vec<Mixer> = (0..tracks)
+                .map(|_| Mixer::new(origin, SAMPLE_RATE, CHANNELS, 0))
+                .collect();
             let (mut samples, mut bytes, mut packets) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut game, mut mic) = (Vec::new(), Vec::new());
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
-                for source in &sources {
+                for (i, source) in sources.iter().enumerate() {
                     packets.append(&mut source.lock().unwrap_or_else(|e| e.into_inner()));
+                    let mixer = &mut mixers[i.min(tracks - 1)];
+                    for packet in packets.drain(..) {
+                        mixer.add(&packet);
+                    }
                 }
-                for packet in packets.drain(..) {
-                    mixer.add(&packet);
-                }
-                let frames = mixer.due(ticks_now());
+                let now = ticks_now();
+                let frames = mixers[0].due(now);
                 if frames == 0 {
                     continue;
                 }
-                mixer.take(frames, &mut samples);
+                if split {
+                    mixers[0].take(frames, &mut game);
+                    mixers[1].take(frames, &mut mic);
+                    mix::interleave(&game, &mic, usize::from(CHANNELS), &mut samples);
+                } else {
+                    mixers[0].take(frames, &mut samples);
+                }
                 mix::to_bytes(&samples, &mut bytes);
                 if stdin.write_all(&bytes).is_err() {
                     break;
@@ -964,7 +994,7 @@ impl SaveJob {
             && std::fs::write(self.cache.join(&meta), buffer::chapters(&placed, length)).is_ok())
         .then_some(meta.as_str());
         let status = Command::new("ffmpeg")
-            .args(buffer::join_args(&list, chapters, &tmp))
+            .args(buffer::join_args(&list, chapters, newest.mic_track, &tmp))
             .current_dir(&self.cache)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

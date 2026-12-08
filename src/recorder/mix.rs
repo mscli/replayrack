@@ -94,6 +94,20 @@ impl Mixer {
 }
 
 /// Little-endian bytes of `samples`, as ffmpeg's `f32le` reads them.
+/// Frames of `a` and `b` (`channels` each) side by side: each output frame is a
+/// frame of `a` followed by one of `b`. The shorter is padded with silence.
+pub fn interleave(a: &[f32], b: &[f32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    let frames = a.len().max(b.len()) / channels;
+    for f in 0..frames {
+        for src in [a, b] {
+            for c in 0..channels {
+                out.push(src.get(f * channels + c).copied().unwrap_or(0.0));
+            }
+        }
+    }
+}
+
 pub fn to_bytes(samples: &[f32], bytes: &mut Vec<u8>) {
     bytes.clear();
     bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
@@ -102,6 +116,13 @@ pub fn to_bytes(samples: &[f32], bytes: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_by_side() {
+        let mut out = Vec::new();
+        interleave(&[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0], 2, &mut out);
+        assert_eq!(out, [1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 0.0, 0.0]);
+    }
 
     /// 1 kHz stream, one channel: one frame per millisecond (10,000 ticks).
     fn mixer() -> Mixer {

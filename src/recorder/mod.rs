@@ -33,6 +33,9 @@ pub struct Settings {
     pub full_volume: bool,
     /// The default microphone, mixed into the same track.
     pub microphone: bool,
+    /// The microphone on a second audio track instead (with game sound on), so
+    /// it can be left out later. Most players play only the first track.
+    pub separate_microphone: bool,
     /// Saves a replay; for example `Alt+F10`.
     pub hotkey: String,
     /// Marks the moment while recording; saved replays get a chapter there.
@@ -55,6 +58,7 @@ impl Default for Settings {
             game_audio: true,
             full_volume: false,
             microphone: false,
+            separate_microphone: false,
             hotkey: "Alt+F10".into(),
             bookmark_hotkey: "Alt+F8".into(),
             save_sound: true,

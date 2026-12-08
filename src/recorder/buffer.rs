@@ -74,6 +74,9 @@ pub struct Capture {
     pub encoder: Encoder,
     /// Whether raw audio (game and microphone, already mixed) arrives on stdin.
     pub audio: bool,
+    /// The audio is game and microphone side by side (four channels), recorded
+    /// as two tracks.
+    pub mic_track: bool,
     pub dir: PathBuf,
     /// Stream time zero as wall-clock time, in microseconds since the Unix epoch.
     /// Frames are stamped with their arrival time relative to it, and the audio
@@ -196,6 +199,20 @@ fn video_filter(c: &Capture) -> String {
     f
 }
 
+/// Splits four-channel audio (game, then microphone) into two tracks. Filters
+/// per output stream, not in the video's filtergraph: there, the graph would
+/// wait on the audio pipe and take video frames only when audio arrives.
+pub const MIC_SPLIT: [&str; 8] = [
+    "-map",
+    "0:a",
+    "-map",
+    "0:a",
+    "-filter:a:0",
+    "pan=stereo|c0=c0|c1=c1",
+    "-filter:a:1",
+    "pan=stereo|c0=c2|c1=c3",
+];
+
 /// ffmpeg arguments that fill the ring in `c.dir`.
 pub fn capture_args(c: &Capture) -> Vec<OsString> {
     let mut args = Vec::new();
@@ -218,7 +235,8 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
         );
     }
     let rate = SAMPLE_RATE.to_string();
-    let channels = CHANNELS.to_string();
+    let split = c.audio && c.mic_track;
+    let channels = (CHANNELS * if split { 2 } else { 1 }).to_string();
     if c.audio {
         push(&mut args, &["-f", "f32le", "-ar", &rate, "-ac", &channels]);
         push(&mut args, &["-thread_queue_size", "4096", "-i", "pipe:0"]);
@@ -227,7 +245,9 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
         &mut args,
         &["-filter_complex", &video_filter(c), "-map", "[v]"],
     );
-    if c.audio {
+    if split {
+        push(&mut args, &MIC_SPLIT);
+    } else if c.audio {
         push(&mut args, &["-map", "0:a"]);
     }
     for a in encoder_args(c.encoder, c.fps) {
@@ -337,8 +357,9 @@ pub fn chapters(marks: &[f64], length: f64) -> String {
 
 /// ffmpeg arguments that join the segments listed in `list` (an ffconcat file in
 /// the working directory, see [`concat_list`]) into an MP4 at `out`, with the
-/// chapters of the ffmetadata file `chapters` (see [`chapters`]) if given.
-pub fn join_args(list: &str, chapters: Option<&str>, out: &Path) -> Vec<OsString> {
+/// chapters of the ffmetadata file `chapters` (see [`chapters`]) if given and
+/// the audio tracks named when the microphone has its own.
+pub fn join_args(list: &str, chapters: Option<&str>, mic_track: bool, out: &Path) -> Vec<OsString> {
     let mut args = Vec::new();
     push(
         &mut args,
@@ -364,17 +385,24 @@ pub fn join_args(list: &str, chapters: Option<&str>, out: &Path) -> Vec<OsString
     }
     push(
         &mut args,
-        &[
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ],
+        &["-map", "0", "-c", "copy", "-movflags", "+faststart"],
     );
+    if mic_track {
+        push(
+            &mut args,
+            &[
+                "-metadata:s:a:0",
+                "title=Game",
+                "-metadata:s:a:0",
+                "handler_name=Game",
+                "-metadata:s:a:1",
+                "title=Microphone",
+                "-metadata:s:a:1",
+                "handler_name=Microphone",
+            ],
+        );
+    }
+    push(&mut args, &["-f", "mp4"]);
     args.push(out.as_os_str().to_owned());
     args
 }
@@ -493,6 +521,7 @@ mod tests {
             seconds: 300,
             encoder,
             audio,
+            mic_track: false,
             dir: PathBuf::from("buf"),
             origin_us: 7,
         }
@@ -551,7 +580,20 @@ mod tests {
 
     #[test]
     fn join_command() {
-        let line = joined(&join_args("join.ffconcat", None, Path::new("out.part")));
+        let line = joined(&join_args(
+            "join.ffconcat",
+            None,
+            false,
+            Path::new("out.part"),
+        ));
+        assert!(!line.contains("title=Microphone"));
+        let two = joined(&join_args(
+            "join.ffconcat",
+            None,
+            true,
+            Path::new("out.part"),
+        ));
+        assert!(two.contains("-metadata:s:a:1 title=Microphone"), "{two}");
         assert!(
             line.contains(
                 "-f concat -safe 0 -protocol_whitelist file,concat -i join.ffconcat -map 0 -c copy"
@@ -636,7 +678,12 @@ mod tests {
         );
         // A mark at the very start needs no "Start" chapter.
         assert!(!chapters(&[0.0], 5.0).contains("Start"));
-        let line = joined(&join_args("j.ffconcat", Some("m.txt"), Path::new("o")));
+        let line = joined(&join_args(
+            "j.ffconcat",
+            Some("m.txt"),
+            false,
+            Path::new("o"),
+        ));
         assert!(
             line.contains("-f ffmetadata -i m.txt -map_chapters 1"),
             "{line}"
@@ -694,7 +741,7 @@ mod real {
         std::fs::write(dir.path().join("m.txt"), chapters(&marks, 3.0)).unwrap();
         let out = dir.path().join("out.mp4");
         let status = Command::new("ffmpeg")
-            .args(join_args("j.ffconcat", Some("m.txt"), &out))
+            .args(join_args("j.ffconcat", Some("m.txt"), false, &out))
             .current_dir(dir.path())
             .status()
             .unwrap();
@@ -716,5 +763,99 @@ mod real {
             .filter_map(|l| l.trim().parse().ok())
             .collect();
         assert_eq!(starts, [0.0, 0.5, 2.25]);
+    }
+
+    /// Four channels (game left, microphone right) through the split and the
+    /// join: two named tracks, each with its own sound.
+    /// `cargo test -- --ignored microphone_on_its_own_track`
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn microphone_on_its_own_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = dir.path().join("ring");
+        std::fs::create_dir(&ring).unwrap();
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=sin(440*2*PI*t)|0|0|sin(880*2*PI*t):s=48000:d=3")
+            .args(MIC_SPLIT)
+            .args(["-c:a", "aac", "-f", "segment", "-segment_time", "1"])
+            .args([
+                "-segment_format",
+                "mpegts",
+                "-segment_list_type",
+                "csv",
+                "-segment_list",
+            ])
+            .arg(ring.join(LIST))
+            .arg(ring.join("seg%03d.ts"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
+        std::fs::write(
+            dir.path().join("j.ffconcat"),
+            concat_list(&[("ring".into(), &segments)]),
+        )
+        .unwrap();
+        let out = dir.path().join("out.mp4");
+        let status = Command::new("ffmpeg")
+            .args(join_args("j.ffconcat", None, true, &out))
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a"])
+            .args(["-show_entries", "stream_tags=name", "-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let titles = String::from_utf8_lossy(&probe.stdout).replace('\r', "");
+        assert_eq!(titles.lines().collect::<Vec<_>>(), ["Game", "Microphone"]);
+        // Loudness per channel: the game is left only, the microphone right only.
+        let rms = |track: &str, channel: u32| -> f64 {
+            let out = Command::new("ffmpeg")
+                .args(["-v", "info", "-i"])
+                .arg(&out)
+                .args([
+                    "-map",
+                    track,
+                    "-af",
+                    &format!("pan=mono|c0=c{channel},volumedetect"),
+                ])
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            log.lines()
+                .find_map(|l| l.split("mean_volume:").nth(1))
+                .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
+                .unwrap_or(-91.0)
+        };
+        assert!(rms("0:a:0", 0) > -10.0 && rms("0:a:0", 1) < -60.0);
+        assert!(rms("0:a:1", 0) < -60.0 && rms("0:a:1", 1) > -10.0);
+
+        // The editor finds the microphone track, and not a second language.
+        let no = std::sync::atomic::AtomicBool::new(false);
+        assert!(crate::editor::cut::has_mic_track(&out, &no));
+        let langs = dir.path().join("langs.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=880:d=1",
+                "-map",
+                "0",
+                "-map",
+                "1",
+            ])
+            .args(["-metadata:s:a:1", "title=English", "-c:a", "aac"])
+            .arg(&langs)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!crate::editor::cut::has_mic_track(&langs, &no));
     }
 }

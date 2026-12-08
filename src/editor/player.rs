@@ -49,6 +49,9 @@ pub enum Cmd {
     Frame(bool),
     /// Loops playback over `start..end` (A-B loop); `None` clears it.
     Loop(Option<(f64, f64)>),
+    /// Plays the first two audio tracks mixed (game and microphone), or only
+    /// the first.
+    MixAudio(bool),
     Quit,
 }
 
@@ -66,6 +69,13 @@ impl Cmd {
                 },
             ]),
             Cmd::SetPause(p) => s(&["set", "pause", if *p { "yes" } else { "no" }]),
+            // A graph must route the video too, or it is not shown.
+            Cmd::MixAudio(true) => s(&[
+                "set",
+                "lavfi-complex",
+                "[aid1][aid2]amix=inputs=2:normalize=0[ao];[vid1]null[vo]",
+            ]),
+            Cmd::MixAudio(false) => s(&["set", "lavfi-complex", ""]),
             Cmd::Frame(true) => s(&["frame-step"]),
             Cmd::Frame(false) => s(&["frame-back-step"]),
             Cmd::Loop(None) => s(&["set", "ab-loop-a", "no"]),

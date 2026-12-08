@@ -717,6 +717,17 @@ impl App {
             changed |= ui
                 .checkbox(&mut settings.microphone, "Microphone")
                 .changed();
+            let both = settings.game_audio && settings.microphone;
+            changed |= ui
+                .add_enabled(
+                    both,
+                    egui::Checkbox::new(&mut settings.separate_microphone, "  On its own track"),
+                )
+                .on_hover_text(
+                    "A second audio track, so the editor can leave it out. \
+                     Most players and chats play only the first (game) track",
+                )
+                .changed();
             changed |= ui
                 .checkbox(&mut settings.save_sound, "Sound when saved")
                 .changed();

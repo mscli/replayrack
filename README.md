@@ -31,7 +31,7 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 
 - **Games.** A game is a window covering its monitor, or a program listed under `games`. Recording follows the game in the foreground and continues while another window is in front. Each game's footage is kept when switching, and a save joins it.
 - **Capture.** Fullscreen games are recorded from their monitor (DXGI Desktop Duplication), which leaves the game's own path to the display untouched, so there is no added input latency; recording pauses while the game is not in front. Games in a window use window capture. Nothing is loaded into the game. Encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
-- **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in.
+- **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in, or recorded on a second track that the editor can leave out.
 - **Bookmarks.** Alt+F8 marks the moment. Saved replays get a chapter at each mark; the editor shows them on its track and M jumps to the next one.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
 - **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
@@ -61,7 +61,7 @@ From the vendors' documentation.
 | Captures | The game's monitor while the game is in front (a window for windowed games) | The display | The game (own capture method; window capture optional) |
 | Other windows | Not recorded | Recorded | Not recorded |
 | Game sound | Game process only | All system sound | Game process |
-| Microphone | Mixed into one track | Separate track available | Separate track available |
+| Microphone | Mixed in, or a separate track | Separate track available | Separate track available |
 | Codecs | H.264 | H.264, HEVC, AV1 | H.264, HEVC, AV1 |
 | GPUs | NVIDIA, AMD, Intel, or CPU | NVIDIA | NVIDIA, AMD, Intel, or CPU |
 | Frame rate | 30, 60 or 120 fps (up to 240 in the config) | Up to 120 fps | Configurable |
@@ -104,6 +104,7 @@ seconds = 300
 fps = 60
 game_audio = true
 microphone = false
+separate_microphone = false  # microphone on a second audio track
 full_volume = false  # ignore the volume mixer
 hotkey = "Alt+F10"
 bookmark_hotkey = "Alt+F8"  # empty: off
