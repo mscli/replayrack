@@ -16,7 +16,7 @@ fn total(view: &View) -> usize {
 fn main() -> ExitCode {
     let mut report = Report::default();
     let clips = make_clips(N);
-    if black_box(build_view(&clips, "", SortKey::DateDesc))
+    if black_box(build_view(&clips, "", SortKey::DateDesc, None))
         .groups
         .is_empty()
     {
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     ];
     for (query, sort) in cases {
         let stats = measure(5, 50, || {
-            let view = black_box(build_view(black_box(&clips), black_box(query), sort));
+            let view = black_box(build_view(black_box(&clips), black_box(query), sort, None));
             assert!(!view.groups.is_empty());
             if query.is_empty() {
                 assert_eq!(total(&view), N);

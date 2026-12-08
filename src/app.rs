@@ -57,6 +57,10 @@ pub struct App {
     io: Sender<Task>,
 
     roots_text: String,
+    /// Starred clips, and whether only they are shown.
+    /// Shared with the I/O thread, which moves a star once a rename is done.
+    stars: Arc<Mutex<crate::library::stars::Stars>>,
+    starred_only: bool,
     wheel_step: WheelStep,
     cache_dirty: bool,
     cache_saved: Instant,
@@ -178,6 +182,10 @@ impl App {
             recorder,
             replay: None,
             roots_text: join_roots(&config.roots),
+            stars: Arc::new(Mutex::new(crate::library::stars::Stars::load(
+                cache_dir.join("stars.txt"),
+            ))),
+            starred_only: false,
             wheel_step: WheelStep::from_system(),
             collapsed: config
                 .collapsed
@@ -401,16 +409,27 @@ impl App {
                     Ok(None) => {}
                     Ok(Some(target)) => {
                         let status = self.status_tx.clone();
+                        let stars = self.stars.clone();
                         let _ = self.io.send(Box::new(move || {
                             if target.exists() {
                                 let _ = status.send("A file with that name already exists".into());
                             } else if let Err(e) = std::fs::rename(&path, &target) {
                                 let _ = status.send(format!("Could not rename: {e}"));
+                            } else {
+                                // Only once renamed: a failed rename keeps its star.
+                                let _ = stars.lock().unwrap().rename(&path, &target);
                             }
                         }));
                     }
                     Err(msg) => self.message = Some((msg.into(), Instant::now())),
                 }
+            }
+            UiAction::Star(ids, on) => {
+                let paths: Vec<PathBuf> = ids.iter().filter_map(|&id| self.path_of(id)).collect();
+                if let Err(e) = self.stars.lock().unwrap().set(&paths, on) {
+                    self.message = Some((format!("Could not save the stars: {e}"), Instant::now()));
+                }
+                self.view_dirty = true;
             }
             UiAction::Trash(ids) => {
                 let paths: Vec<PathBuf> = ids.iter().filter_map(|&id| self.path_of(id)).collect();
@@ -481,6 +500,15 @@ impl App {
                         }
                     }
                 });
+
+            if ui
+                .selectable_label(self.starred_only, "Starred")
+                .on_hover_text("Show only starred clips")
+                .clicked()
+            {
+                self.starred_only = !self.starred_only;
+                self.view_dirty = true;
+            }
 
             ui.separator();
             ui.label("Folders");
@@ -747,7 +775,21 @@ impl App {
         self.drain_events();
 
         if self.view_dirty {
-            self.view = search::build_view(&self.index.clips, &self.state.query, self.config.sort);
+            let stars = self.stars.lock().unwrap();
+            self.state.starred = if stars.is_empty() {
+                Default::default()
+            } else {
+                self.index
+                    .clips
+                    .iter()
+                    .filter(|c| stars.contains(&c.path))
+                    .map(|c| c.id)
+                    .collect()
+            };
+            drop(stars);
+            let only = self.starred_only.then_some(&self.state.starred);
+            self.view =
+                search::build_view(&self.index.clips, &self.state.query, self.config.sort, only);
             self.view_dirty = false;
         }
 
@@ -807,6 +849,10 @@ impl App {
                 });
             } else if self.index.clips.is_empty() {
                 ui.centered_and_justified(|ui| ui.weak("No clips found yet."));
+            } else if self.starred_only && self.state.starred.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.weak("No starred clips. Right-click a clip and choose Star.")
+                });
             } else {
                 actions.extend(self.grid.show(
                     ui,

@@ -9,12 +9,27 @@ const TRASH_LABEL: &str = "Move to Recycle Bin";
 const TRASH_LABEL: &str = "Move to trash";
 
 /// Fills a context menu for `clip`, or for `targets` when several clips are
-/// selected (call inside `Response::context_menu`).
-pub fn clip_menu(ui: &mut egui::Ui, clip: &Clip, targets: &[u32], actions: &mut Vec<UiAction>) {
+/// selected (call inside `Response::context_menu`). `starred`: all targets are.
+pub fn clip_menu(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    targets: &[u32],
+    starred: bool,
+    actions: &mut Vec<UiAction>,
+) {
     let id = clip.id;
+    let star = if starred {
+        (
+            "Remove star".to_owned(),
+            UiAction::Star(targets.to_vec(), false),
+        )
+    } else {
+        ("Star".to_owned(), UiAction::Star(targets.to_vec(), true))
+    };
     let items: Vec<(String, UiAction)> = if targets.len() > 1 {
         let n = targets.len();
         vec![
+            star,
             ("Copy".into(), UiAction::CopyFile(targets.to_vec())),
             ("Copy paths".into(), UiAction::CopyPath(targets.to_vec())),
             (
@@ -27,6 +42,7 @@ pub fn clip_menu(ui: &mut egui::Ui, clip: &Clip, targets: &[u32], actions: &mut 
             ("Edit".into(), UiAction::Edit(id)),
             ("Open in mpv".into(), UiAction::Open(id)),
             ("Show in folder".into(), UiAction::Reveal(id)),
+            star,
             ("Copy".into(), UiAction::CopyFile(vec![id])),
             ("Copy path".into(), UiAction::CopyPath(vec![id])),
             ("Rename".into(), UiAction::BeginRename(id)),

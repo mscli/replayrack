@@ -92,8 +92,14 @@ fn compare(a: &Clip, na: &str, b: &Clip, nb: &str, sort: SortKey) -> Ordering {
 }
 
 /// Filters `clips` by a fuzzy `query` over file and group names (empty matches all)
-/// and sorts within each group by `sort`. Groups are ordered by name, "Other" last.
-pub fn build_view(clips: &[Clip], query: &str, sort: SortKey) -> View {
+/// and, with `only`, to those ids; sorts within each group by `sort`. Groups are
+/// ordered by name, "Other" last.
+pub fn build_view(
+    clips: &[Clip],
+    query: &str,
+    sort: SortKey,
+    only: Option<&std::collections::HashSet<u32>>,
+) -> View {
     let query = query.trim();
     let pattern = (!query.is_empty()).then(|| {
         Pattern::new(
@@ -109,6 +115,9 @@ pub fn build_view(clips: &[Clip], query: &str, sort: SortKey) -> View {
     SCRATCH.with(|s| {
         let s = &mut *s.borrow_mut();
         for (pos, clip) in clips.iter().enumerate() {
+            if only.is_some_and(|ids| !ids.contains(&clip.id)) {
+                continue;
+            }
             if let Some(p) = &pattern {
                 s.haystack.clear();
                 s.haystack.push_str(&clip.group);
@@ -185,7 +194,7 @@ mod tests {
     #[test]
     fn groups_ordered_other_last() {
         let c = sample();
-        let v = build_view(&c, "", SortKey::NameAsc);
+        let v = build_view(&c, "", SortKey::NameAsc, None);
         let n: Vec<&str> = v.groups.iter().map(|g| &*g.name).collect();
         assert_eq!(n, ["Alpha", "alpha2", "zeta", "Other"]);
     }
@@ -195,7 +204,7 @@ mod tests {
         let c = sample();
         // The "zeta" group, wherever the sort puts it.
         let at = |s| {
-            let v = build_view(&c, "", s);
+            let v = build_view(&c, "", s, None);
             let g = v.groups.iter().position(|g| &*g.name == "zeta").unwrap();
             ids(&c, &v, g)
         };
@@ -222,7 +231,7 @@ mod tests {
             clip(2, "g", "b.mp4", 1, 1, Some(5)),
             clip(3, "g", "c.mp4", 1, 1, Some(9)),
         ];
-        let at = |s| ids(&c, &build_view(&c, "", s), 0);
+        let at = |s| ids(&c, &build_view(&c, "", s, None), 0);
         assert_eq!(at(SortKey::DurationDesc), [3, 2, 1]);
         assert_eq!(at(SortKey::DurationAsc), [2, 3, 1]);
     }
@@ -230,12 +239,14 @@ mod tests {
     #[test]
     fn query_filters_and_keeps_sort() {
         let c = sample();
-        let v = build_view(&c, "zeta", SortKey::NameAsc);
+        let v = build_view(&c, "zeta", SortKey::NameAsc, None);
         assert_eq!(v.groups.len(), 1);
         assert_eq!(ids(&c, &v, 0), [5, 2]);
-        let v = build_view(&c, "ZETA/a", SortKey::NameAsc);
+        let v = build_view(&c, "ZETA/a", SortKey::NameAsc, None);
         assert_eq!(ids(&c, &v, 0), [5]);
-        assert!(build_view(&c, "qqqq", SortKey::NameAsc).groups.is_empty());
+        assert!(build_view(&c, "qqqq", SortKey::NameAsc, None)
+            .groups
+            .is_empty());
     }
 
     #[test]
@@ -253,7 +264,7 @@ mod tests {
                 )
             })
             .collect();
-        build_view(&c, "g1", SortKey::DateDesc);
+        build_view(&c, "g1", SortKey::DateDesc, None);
         let cases = [
             ("", SortKey::DateDesc),
             ("", SortKey::NameAsc),
@@ -266,7 +277,7 @@ mod tests {
         for (q, sort) in cases {
             let t = std::time::Instant::now();
             for _ in 0..5 {
-                std::hint::black_box(build_view(&c, q, sort));
+                std::hint::black_box(build_view(&c, q, sort, None));
             }
             let d = t.elapsed() / 5;
             println!("10k clips, query {q:?}, {sort:?}: {d:?}");
@@ -284,7 +295,7 @@ mod tests {
             clip(4, "Other", "a.mp4", 1, 20, None),
         ];
         let names = |s| {
-            build_view(&c, "", s)
+            build_view(&c, "", s, None)
                 .groups
                 .iter()
                 .map(|g| g.name.to_string())
@@ -312,8 +323,24 @@ mod tests {
             clip(3, "Other", "a.mp4", 1, 1, None),
             clip(4, "Game 1", "a.mp4", 1, 1, None),
         ];
-        let v = build_view(&c, "", SortKey::NameAsc);
+        let v = build_view(&c, "", SortKey::NameAsc, None);
         let n: Vec<&str> = v.groups.iter().map(|g| &*g.name).collect();
         assert_eq!(n, ["Game 1", "game 2", "Game 10", "Other"]);
+    }
+
+    #[test]
+    fn only_the_given_clips() {
+        let c = vec![
+            clip(1, "A", "a.mp4", 1, 1, None),
+            clip(2, "A", "b.mp4", 1, 1, None),
+            clip(3, "B", "c.mp4", 1, 1, None),
+        ];
+        let only: std::collections::HashSet<u32> = [2].into();
+        let v = build_view(&c, "", SortKey::NameAsc, Some(&only));
+        assert_eq!(v.groups.len(), 1);
+        assert_eq!(ids(&c, &v, 0), [2]);
+        assert!(build_view(&c, "c.mp4", SortKey::NameAsc, Some(&only))
+            .groups
+            .is_empty());
     }
 }

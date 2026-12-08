@@ -142,7 +142,7 @@ impl GridBench {
         }
         let dir = std::env::temp_dir().join("replayrack-bench-thumbs");
         let index = synthetic_index(clips, &dir);
-        let view = search::build_view(&index.clips, "", Default::default());
+        let view = search::build_view(&index.clips, "", Default::default(), None);
         Self {
             index,
             view,

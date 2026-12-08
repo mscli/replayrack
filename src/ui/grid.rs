@@ -384,7 +384,8 @@ impl Grid {
             } else {
                 vec![clip.id]
             };
-            menu::clip_menu(ui, clip, &targets, actions);
+            let starred = targets.iter().all(|t| state.starred.contains(t));
+            menu::clip_menu(ui, clip, &targets, starred, actions);
         });
 
         let selected = state.is_selected(clip.id);
@@ -457,6 +458,21 @@ impl Grid {
             );
             painter.rect_filled(badge, CornerRadius::same(3), visuals.selection.bg_fill);
             painter.galley(badge.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+        }
+        if state.starred.contains(&clip.id) {
+            // Drawn: the system font has no star character.
+            let side = 20.0;
+            let badge = Rect::from_min_size(
+                Pos2::new(thumb.right() - side - 6.0, thumb.top() + 6.0),
+                Vec2::splat(side),
+            );
+            painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha(150));
+            star(
+                &painter,
+                badge.center(),
+                7.5,
+                Color32::from_rgb(250, 204, 21),
+            );
         }
         if selected {
             painter.rect_stroke(
@@ -886,6 +902,31 @@ fn cover(img: image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
 fn thumb_pixels(card_width: f32, ppp: f32) -> [usize; 2] {
     let w = (card_width * ppp).floor().max(1.0);
     [w as usize, (w * 9.0 / 16.0).round().max(1.0) as usize]
+}
+
+/// A filled five-pointed star of outer radius `r` at `center`: a pentagon and a
+/// triangle per point (egui fills convex shapes only).
+fn star(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let at = |i: usize, radius: f32| {
+        let a = std::f32::consts::TAU * i as f32 / 10.0 - std::f32::consts::FRAC_PI_2;
+        center + Vec2::new(a.cos(), a.sin()) * radius
+    };
+    let inner = r * 0.42;
+    let pentagon: Vec<Pos2> = (0..5).map(|i| at(2 * i + 1, inner)).collect();
+    painter.add(egui::Shape::convex_polygon(
+        pentagon,
+        color,
+        egui::Stroke::NONE,
+    ));
+    for i in 0..5 {
+        let tip = at(2 * i, r);
+        let (a, b) = (at((2 * i + 9) % 10, inner), at(2 * i + 1, inner));
+        painter.add(egui::Shape::convex_polygon(
+            vec![a, tip, b],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
 }
 
 #[cfg(test)]

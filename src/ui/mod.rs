@@ -44,6 +44,8 @@ pub enum UiAction {
         new_name: String,
     },
     Trash(Vec<u32>),
+    /// Star (`true`) or unstar the clips.
+    Star(Vec<u32>, bool),
     ToggleGroup(Arc<str>),
     /// Clips currently on screen, for thumbnail priority.
     Visible(Vec<u32>),
@@ -65,6 +67,8 @@ pub struct UiState {
     pub renaming: Option<(u32, String)>,
     /// Grid columns in the last frame, for arrow-key navigation.
     pub columns: usize,
+    /// Starred clips, refreshed with the view.
+    pub starred: std::collections::HashSet<u32>,
 }
 
 impl UiState {

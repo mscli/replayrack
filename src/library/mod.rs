@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod scan;
+pub mod stars;
 pub mod watch;
 
 use crate::model::{Clip, LibEvent, ThumbState};
