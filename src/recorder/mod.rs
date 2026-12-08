@@ -8,10 +8,18 @@
 //! microphone, if enabled). Saving joins the newest segments without re-encoding,
 //! into `<library>/<game>/`, where the clip shows up like any other.
 //!
-//! Nothing runs while the recorder is off. Windows only.
+//! Nothing runs while the recorder is off.
+//!
+//! On Linux (X11 sessions) the screen is read by ffmpeg's `x11grab`, the active
+//! window comes from the window manager, hotkeys are key grabs and the sound is
+//! the default output's monitor (everything that plays), not the game's alone.
 
 pub mod buffer;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod mix;
+#[cfg(any(windows, target_os = "linux"))]
+mod save;
 #[cfg(windows)]
 mod win;
 
@@ -29,7 +37,8 @@ pub struct Settings {
     /// Video codec. HEVC needs a GPU encoder that supports it; without one,
     /// H.264 is recorded.
     pub codec: buffer::Codec,
-    /// Sound of the game's process (and its child processes) only.
+    /// Sound of the game's process (and its child processes) only. On Linux, the
+    /// default output (everything that plays).
     pub game_audio: bool,
     /// Records the game at its own loudness instead of its level in the Windows
     /// volume mixer. Off: replays sound as loud as the game did.
@@ -145,12 +154,23 @@ fn vk_code(key: &str) -> Option<u32> {
 pub struct Recorder {
     #[cfg(windows)]
     inner: win::Handle,
+    #[cfg(target_os = "linux")]
+    inner: linux::Handle,
 }
 
 impl Recorder {
     /// Whether this platform can record.
     pub fn supported() -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "linux"))
+    }
+
+    /// What sound `Settings::game_audio` records here.
+    pub fn game_audio_label() -> &'static str {
+        if cfg!(target_os = "linux") {
+            "Desktop sound"
+        } else {
+            "Game sound"
+        }
     }
 
     /// Starts watching for games. Replays are saved under `root`. `cache` holds the
@@ -166,7 +186,11 @@ impl Recorder {
         {
             win::Handle::start(settings, root, cache, ctx).map(|inner| Self { inner })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::Handle::start(settings, root, cache, ctx).map(|inner| Self { inner })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             None
         }
@@ -175,23 +199,23 @@ impl Recorder {
     /// Applies changed settings or library folder.
     #[allow(unused_variables)]
     pub fn update(&self, settings: Settings, root: Option<PathBuf>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.inner.update(settings, root);
     }
 
     /// Saves a replay now, as the hotkey does.
     pub fn save(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.inner.save();
     }
 
     /// Events since the last call.
     pub fn poll(&self) -> Vec<Event> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.poll()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Vec::new()
         }

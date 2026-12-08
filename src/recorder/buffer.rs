@@ -92,6 +92,7 @@ impl Codec {
             (Encoder::Nvenc, Codec::Hevc) => "hevc_nvenc",
             (Encoder::Amf, Codec::Hevc) => "hevc_amf",
             (Encoder::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Encoder::Vaapi, Codec::Hevc) => "hevc_vaapi",
             (Encoder::X264, _) => return None,
         })
     }
@@ -196,6 +197,8 @@ fn encoder_args(encoder: Encoder, codec: Codec, fps: u32) -> Vec<String> {
             "-maxrate",
             "60M",
         ],
+        // Constant quality; no B-frames, as for NVENC.
+        Encoder::Vaapi => vec!["-c:v", name, "-rc_mode", "CQP", "-qp", quality, "-bf", "0"],
         Encoder::X264 => vec![
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "60M", "-bufsize",
             "120M",
@@ -245,10 +248,182 @@ fn video_filter(c: &Capture) -> String {
     );
     match c.encoder {
         Encoder::Nvenc | Encoder::Amf => {}
-        Encoder::Qsv | Encoder::X264 => f.push_str(",hwdownload,format=bgra,format=nv12"),
+        Encoder::Qsv | Encoder::X264 | Encoder::Vaapi => {
+            f.push_str(",hwdownload,format=bgra,format=nv12")
+        }
     }
     f.push_str("[v]");
     f
+}
+
+/// What to capture on Linux (X11) and how. The screen is read by ffmpeg's
+/// `x11grab` and the sound comes from PulseAudio or PipeWire, both as ffmpeg
+/// inputs: no audio passes through ReplayRack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct X11Capture {
+    /// The X display, as `DISPLAY` names it (`:0`).
+    pub display: String,
+    pub source: X11Source,
+    pub fps: u32,
+    /// Replay length.
+    pub seconds: u32,
+    pub encoder: Encoder,
+    /// Must have an encoder on `encoder` (see [`Codec::encoder_name`]).
+    pub codec: Codec,
+    /// The default output's monitor (everything that plays): the game's own sound
+    /// cannot be told apart yet.
+    pub desktop_audio: bool,
+    /// The default input.
+    pub microphone: bool,
+    /// Both sounds on, the microphone on its own track.
+    pub mic_track: bool,
+    pub dir: PathBuf,
+    /// Stream time zero as wall-clock time, in microseconds since the Unix epoch.
+    /// All inputs are stamped with the wall clock and shifted by it, so they line
+    /// up with each other and with the bookmarks however long ffmpeg takes to
+    /// start.
+    pub origin_us: u64,
+}
+
+/// Where X11 frames come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X11Source {
+    /// A monitor's area of the screen, for a fullscreen game.
+    Screen { x: i32, y: i32, w: u32, h: u32 },
+    /// One window, by id: a game in a window. Follows the window as it moves,
+    /// and under a compositor shows the window alone.
+    Window(u32),
+}
+
+/// PulseAudio's names for the default output's monitor and the default input;
+/// PipeWire's PulseAudio server knows them too.
+pub const DEFAULT_MONITOR: &str = "@DEFAULT_MONITOR@";
+pub const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
+
+/// ffmpeg arguments that fill the ring in `c.dir` from an X11 screen.
+pub fn x11_capture_args(c: &X11Capture) -> Vec<OsString> {
+    let mut args = Vec::new();
+    push(
+        &mut args,
+        &["-hide_banner", "-nostdin", "-v", "error", "-y"],
+    );
+    push(&mut args, c.encoder.device_args());
+    // The screen: frames stamped with the wall clock (x11grab's own clock is
+    // the monotonic one, which the sound inputs do not share).
+    push(
+        &mut args,
+        &[
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            "x11grab",
+            "-framerate",
+            &c.fps.to_string(),
+            "-draw_mouse",
+            "0",
+        ],
+    );
+    let input = match c.source {
+        X11Source::Screen { x, y, w, h } => {
+            push(&mut args, &["-video_size", &format!("{w}x{h}")]);
+            format!("{}+{x},{y}", c.display)
+        }
+        X11Source::Window(id) => {
+            push(&mut args, &["-window_id", &id.to_string()]);
+            c.display.clone()
+        }
+    };
+    push(&mut args, &["-thread_queue_size", "64", "-i", &input]);
+    // The sound: PulseAudio stamps it with the wall clock less its latency.
+    let rate = SAMPLE_RATE.to_string();
+    let channels = CHANNELS.to_string();
+    let mut inputs = 1;
+    for (on, device) in [
+        (c.desktop_audio, DEFAULT_MONITOR),
+        (c.microphone, DEFAULT_SOURCE),
+    ] {
+        if on {
+            push(
+                &mut args,
+                &["-f", "pulse", "-sample_rate", &rate, "-channels", &channels],
+            );
+            push(&mut args, &["-thread_queue_size", "1024", "-i", device]);
+            inputs += 1;
+        }
+    }
+    // Output time = wall time - origin, as the bookmarks are stamped.
+    push(
+        &mut args,
+        &[
+            "-copyts",
+            "-output_ts_offset",
+            &format!(
+                "-{}.{:06}",
+                c.origin_us / 1_000_000,
+                c.origin_us % 1_000_000
+            ),
+        ],
+    );
+    let frames = match c.encoder {
+        Encoder::Vaapi => "format=nv12,hwupload",
+        _ => "format=nv12",
+    };
+    push(&mut args, &["-filter:v", frames, "-map", "0:v"]);
+    match (inputs, c.mic_track) {
+        (1, _) => {}
+        (2, _) | (_, true) => {
+            for i in 1..inputs {
+                push(&mut args, &["-map", &format!("{i}:a")]);
+            }
+        }
+        // Both sounds on one track. Its own graph: in the video's, frames would
+        // wait on the sound.
+        (_, false) => push(
+            &mut args,
+            &[
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]",
+                "-map",
+                "[a]",
+            ],
+        ),
+    }
+    for a in encoder_args(c.encoder, c.codec, c.fps) {
+        args.push(a.into());
+    }
+    if inputs > 1 {
+        push(&mut args, &["-c:a", "aac", "-b:a", "192k"]);
+    }
+    segment_args(&mut args, c.seconds);
+    args
+}
+
+/// Output options that write the ring of MPEG-TS segments and their list.
+fn segment_args(args: &mut Vec<OsString>, seconds: u32) {
+    let wrap = wrap(seconds).to_string();
+    let segment = SEGMENT_SECS.to_string();
+    push(
+        args,
+        &[
+            "-f",
+            "segment",
+            "-segment_time",
+            &segment,
+            "-segment_format",
+            "mpegts",
+            "-segment_wrap",
+            &wrap,
+            "-segment_list",
+            LIST,
+            "-segment_list_type",
+            "csv",
+            "-segment_list_size",
+            &wrap,
+            "-reset_timestamps",
+            "0",
+            "seg%03d.ts",
+        ],
+    );
 }
 
 /// Splits four-channel audio (game, then microphone) into two tracks. Filters
@@ -308,30 +483,7 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
     if c.audio {
         push(&mut args, &["-c:a", "aac", "-b:a", "192k"]);
     }
-    let wrap = wrap(c.seconds).to_string();
-    let segment = SEGMENT_SECS.to_string();
-    push(
-        &mut args,
-        &[
-            "-f",
-            "segment",
-            "-segment_time",
-            &segment,
-            "-segment_format",
-            "mpegts",
-            "-segment_wrap",
-            &wrap,
-            "-segment_list",
-            LIST,
-            "-segment_list_type",
-            "csv",
-            "-segment_list_size",
-            &wrap,
-            "-reset_timestamps",
-            "0",
-            "seg%03d.ts",
-        ],
-    );
+    segment_args(&mut args, c.seconds);
     args
 }
 
@@ -640,6 +792,92 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("gfxcapture"));
+    }
+
+    fn x11(desktop_audio: bool, microphone: bool, mic_track: bool) -> X11Capture {
+        X11Capture {
+            display: ":1".into(),
+            source: X11Source::Screen {
+                x: 1920,
+                y: 0,
+                w: 2560,
+                h: 1440,
+            },
+            fps: 60,
+            seconds: 300,
+            encoder: Encoder::X264,
+            codec: Codec::H264,
+            desktop_audio,
+            microphone,
+            mic_track,
+            dir: PathBuf::from("buf"),
+            origin_us: 1_700_000_000_250_000,
+        }
+    }
+
+    #[test]
+    fn x11_capture_command() {
+        let line = joined(&x11_capture_args(&x11(true, false, false)));
+        assert!(
+            line.contains(
+                "-use_wallclock_as_timestamps 1 -f x11grab -framerate 60 -draw_mouse 0 \
+                 -video_size 2560x1440 -thread_queue_size 64 -i :1+1920,0 \
+                 -f pulse -sample_rate 48000 -channels 2 -thread_queue_size 1024 \
+                 -i @DEFAULT_MONITOR@ -copyts -output_ts_offset -1700000000.250000 \
+                 -filter:v format=nv12 -map 0:v -map 1:a -c:v libx264"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("-g 60 -keyint_min 60 -force_key_frames expr:gte(t,n_forced*1)"));
+        assert!(line.contains("-c:a aac -b:a 192k -f segment"), "{line}");
+        assert!(line.contains("-segment_wrap 320") && line.ends_with("seg%03d.ts"));
+        assert!(!line.contains("-vaapi_device"));
+
+        // No sound at all.
+        let line = joined(&x11_capture_args(&x11(false, false, false)));
+        assert!(!line.contains("pulse") && !line.contains("-c:a"), "{line}");
+        assert!(line.contains("-map 0:v -c:v"), "{line}");
+
+        // Microphone only.
+        let line = joined(&x11_capture_args(&x11(false, true, false)));
+        assert!(line.contains("-i @DEFAULT_SOURCE@") && !line.contains("MONITOR"));
+        assert!(line.contains("-map 0:v -map 1:a -c:v"), "{line}");
+
+        // Both, mixed, and both on their own tracks.
+        let line = joined(&x11_capture_args(&x11(true, true, false)));
+        assert!(
+            line.contains(
+                "-map 0:v -filter_complex \
+                 [1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a] \
+                 -map [a] -c:v"
+            ),
+            "{line}"
+        );
+        let line = joined(&x11_capture_args(&x11(true, true, true)));
+        assert!(line.contains("-map 0:v -map 1:a -map 2:a -c:v"), "{line}");
+        assert!(!line.contains("amix"));
+
+        // A window, on VA-API.
+        let mut c = x11(false, false, false);
+        c.source = X11Source::Window(0x2a0000f);
+        c.encoder = Encoder::Vaapi;
+        c.codec = Codec::Hevc;
+        let line = joined(&x11_capture_args(&c));
+        assert!(line.starts_with(
+            "-hide_banner -nostdin -v error -y -vaapi_device /dev/dri/renderD128 \
+             -use_wallclock_as_timestamps 1"
+        ));
+        assert!(
+            line.contains("-draw_mouse 0 -window_id 44040207 -thread_queue_size 64 -i :1 -copyts"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "-filter:v format=nv12,hwupload -map 0:v -c:v hevc_vaapi -rc_mode CQP -qp 25 \
+                 -bf 0 -tag:v hvc1 -g 60"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

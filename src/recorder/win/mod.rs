@@ -6,15 +6,16 @@
 mod audio;
 mod game;
 
-use super::buffer::{self, Capture, Segment, Stamp, CHANNELS, SAMPLE_RATE};
+use super::buffer::{self, Capture, CHANNELS, SAMPLE_RATE};
 use super::mix::{self, Mixer, Shared};
+use super::save::{self, wall_us, Ring, SaveJob};
 use super::{Event, Hotkey, Settings, State};
 use crate::editor::cut;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,6 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -45,7 +45,7 @@ const WM_COMMANDS: u32 = WM_APP + 1;
 const WM_FOREGROUND: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
 const BOOKMARK_ID: i32 = 2;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 enum Request {
@@ -141,54 +141,12 @@ impl Reporter {
     }
 }
 
-/// One recording's segment ring on disk. The directory is removed when the last
-/// user lets go of it: the session, the footage kept after switching games, or a
-/// save in progress.
-struct Ring {
-    dir: PathBuf,
-    /// Footage of the same process joins up across recordings.
-    pid: u32,
-    hwnd: isize,
-    game: String,
-    /// Width, height and frame rate: rings join without re-encoding only if equal.
-    format: (i32, i32, u32),
-    /// Whether ffmpeg is still writing it.
-    recording: AtomicBool,
-    /// Newest segments left out of replays: the seconds before a monitor capture
-    /// paused, when something other than the game was on screen.
-    cut: AtomicU32,
-    /// Wall time of stream time zero, in microseconds.
-    origin_us: u64,
-    /// Bookmarks, in stream seconds.
-    marks: Mutex<Vec<f64>>,
-    /// The microphone is on its own audio track.
-    mic_track: bool,
-    codec: buffer::Codec,
-}
-
-impl Ring {
-    fn segments(&self) -> Vec<Segment> {
-        let mut list = std::fs::read_to_string(self.dir.join(buffer::LIST))
-            .map(|t| buffer::parse_list(&t))
-            .unwrap_or_default();
-        let cut = self.cut.load(Ordering::Relaxed) as usize;
-        list.truncate(list.len().saturating_sub(cut));
-        list
-    }
-
-    /// Whether the game may still be played: its process runs (or, if that cannot
-    /// be asked, its window exists).
-    fn alive(&self) -> bool {
-        // SAFETY: plain query on a window handle.
-        game::running(self.pid)
-            .unwrap_or_else(|| unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))) }.as_bool())
-    }
-}
-
-impl Drop for Ring {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+/// Whether a ring's game may still be played: its process runs (or, if that
+/// cannot be asked, its window exists).
+fn alive(ring: &Ring) -> bool {
+    // SAFETY: plain query on a window handle.
+    game::running(ring.pid)
+        .unwrap_or_else(|| unsafe { IsWindow(Some(HWND(ring.window as *mut _))) }.as_bool())
 }
 
 /// Capture attempts of a game before giving up on it until another is played.
@@ -405,10 +363,7 @@ impl Worker {
             self.report.error("No game is being recorded");
             return;
         };
-        let at = wall_us().saturating_sub(s.ring.origin_us) as f64 / 1e6;
-        if let Ok(mut marks) = s.ring.marks.lock() {
-            marks.push(at);
-        }
+        s.ring.mark();
         self.report.send(Event::Marked);
     }
 
@@ -482,7 +437,7 @@ impl Worker {
     fn start_session(&mut self, game: game::Game) {
         self.stop_session(true);
         // A closed game's footage is kept only until another game is recorded.
-        self.past.retain(|r| r.pid == game.pid || r.alive());
+        self.past.retain(|r| r.pid == game.pid || alive(r));
         self.sessions += 1;
         let dir = self
             .cache
@@ -516,7 +471,7 @@ impl Worker {
         let ring = Arc::new(Ring {
             dir: dir.clone(),
             pid: game.pid,
-            hwnd: game.hwnd,
+            window: game.hwnd,
             game: game.name.clone(),
             // The size of the frames: the monitor's for monitor capture.
             format: (size.0, size.1, fps),
@@ -653,20 +608,7 @@ impl Worker {
         if let Some(s) = self.session.as_ref().filter(|s| s.game.pid == pid) {
             rings.push(&s.ring);
         }
-        let Some(format) = rings.last().map(|r| r.format) else {
-            return Vec::new();
-        };
-        let mut picked = Vec::new();
-        let mut left = f64::from(self.settings.seconds);
-        for ring in rings.into_iter().rev() {
-            if ring.format != format || left <= 0.0 {
-                break;
-            }
-            left -= buffer::covered(&ring.segments());
-            picked.push(ring.clone());
-        }
-        picked.reverse();
-        picked
+        save::footage(rings, self.settings.seconds)
     }
 
     /// Drops kept footage that no save can use any more.
@@ -904,13 +846,6 @@ fn spawn_writer(
         .expect("spawn audio mixer")
 }
 
-/// Wall-clock time in microseconds since the Unix epoch, as ffmpeg's `RTCTIME`.
-fn wall_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros() as u64)
-}
-
 /// The performance counter in 100 ns ticks: the clock of WASAPI capture times.
 fn ticks_now() -> u64 {
     let (mut count, mut freq) = (0i64, 0i64);
@@ -941,172 +876,10 @@ fn kill_on_close_job() -> Option<HANDLE> {
     }
 }
 
-struct SaveJob {
-    /// The footage to join, oldest first. Holding them keeps their files.
-    rings: Vec<Arc<Ring>>,
-    /// Parent of the ring directories.
-    cache: PathBuf,
-    seconds: u32,
-    root: PathBuf,
-    sound: bool,
-}
-
-impl SaveJob {
-    /// Waits for the segment being written when the hotkey was pressed, so the
-    /// replay includes that moment, then joins the newest segments.
-    fn run(&self) -> Result<PathBuf, String> {
-        let newest = self.rings.last().ok_or("Nothing has been recorded yet")?;
-        let recording = || newest.recording.load(Ordering::Relaxed);
-        if recording() {
-            let pressed = newest.segments().last().map(|s| s.end);
-            let deadline =
-                Instant::now() + Duration::from_millis(u64::from(buffer::SEGMENT_SECS) * 1500);
-            while newest.segments().last().map(|s| s.end) == pressed
-                && recording()
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        // Newest footage first, until the length is covered.
-        let mut runs: Vec<(String, Vec<Segment>)> = Vec::new();
-        let mut marks: Vec<Vec<f64>> = Vec::new();
-        let mut left = f64::from(self.seconds);
-        for ring in self.rings.iter().rev() {
-            if left <= 0.0 {
-                break;
-            }
-            let all = ring.segments();
-            let picked = buffer::select(&all, left.ceil() as u32).to_vec();
-            left -= buffer::covered(&picked);
-            let dir = ring
-                .dir
-                .file_name()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            runs.push((dir, picked));
-            marks.push(ring.marks.lock().map(|m| m.clone()).unwrap_or_default());
-        }
-        runs.reverse();
-        marks.reverse();
-        if runs.iter().all(|r| r.1.is_empty()) {
-            return Err("Nothing has been recorded yet".into());
-        }
-        let runs: Vec<(String, &[Segment])> = runs
-            .iter()
-            .map(|(d, s)| (d.clone(), s.as_slice()))
-            .collect();
-
-        let name = &newest.game;
-        let game =
-            existing_folder(&self.root, &buffer::safe_name(name)).unwrap_or_else(|| name.clone());
-        let planned = buffer::replay_path(&self.root, &game, now(), Path::exists);
-        let folder = planned.parent().unwrap_or(&self.root);
-        std::fs::create_dir_all(folder)
-            .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-        let tmp = cut::temp_path(&planned);
-        static SAVES: AtomicU32 = AtomicU32::new(0);
-        let list = format!("join-{}.ffconcat", SAVES.fetch_add(1, Ordering::Relaxed));
-        std::fs::write(self.cache.join(&list), buffer::concat_list(&runs))
-            .map_err(|e| format!("Could not save the replay: {e}"))?;
-        // Bookmarks become chapters.
-        let placed = buffer::place_marks(
-            &runs
-                .iter()
-                .zip(&marks)
-                .map(|((_, s), m)| (*s, m.as_slice()))
-                .collect::<Vec<_>>(),
-        );
-        let length: f64 = runs.iter().map(|(_, s)| buffer::covered(s)).sum();
-        let meta = format!("{list}.chapters");
-        let chapters = (!placed.is_empty()
-            && std::fs::write(self.cache.join(&meta), buffer::chapters(&placed, length)).is_ok())
-        .then_some(meta.as_str());
-        let status = Command::new("ffmpeg")
-            .args(buffer::join_args(
-                &list,
-                chapters,
-                newest.mic_track,
-                newest.codec,
-                &tmp,
-            ))
-            .current_dir(&self.cache)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = std::fs::remove_file(self.cache.join(&list));
-        let _ = std::fs::remove_file(self.cache.join(&meta));
-        if !status.is_ok_and(|s| s.success()) || !std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
-        {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("The replay could not be saved".into());
-        }
-        place(&tmp, &self.root, &game)
-    }
-}
-
-/// Moves the finished file to the first free replay name without replacing a file.
-fn place(tmp: &Path, root: &Path, game: &str) -> Result<PathBuf, String> {
-    for _ in 0..100 {
-        let out = buffer::replay_path(root, game, now(), Path::exists);
-        match std::fs::hard_link(tmp, &out) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(tmp);
-                return Ok(out);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) if !out.exists() => {
-                return std::fs::rename(tmp, &out)
-                    .map(|()| out)
-                    .map_err(|e| format!("Could not save the replay: {e}"));
-            }
-            Err(_) => continue,
-        }
-    }
-    let _ = std::fs::remove_file(tmp);
-    Err("Could not find a free file name".into())
-}
-
-/// A folder in `root` whose name matches `name` ignoring case (such as one made by
-/// another recorder), so replays join its group in the library.
-fn existing_folder(root: &Path, name: &str) -> Option<String> {
-    std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|n| n.eq_ignore_ascii_case(name))
-}
-
-fn now() -> Stamp {
-    // SAFETY: no preconditions.
-    let t = unsafe { GetLocalTime() };
-    Stamp {
-        year: t.wYear,
-        month: t.wMonth,
-        day: t.wDay,
-        hour: t.wHour,
-        minute: t.wMinute,
-        second: t.wSecond,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn existing_folders_match_ignoring_case() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("Counter-strike 2")).unwrap();
-        assert_eq!(
-            existing_folder(dir.path(), "Counter-Strike 2").as_deref(),
-            Some("Counter-strike 2")
-        );
-        assert_eq!(existing_folder(dir.path(), "Overwatch"), None);
-    }
+    use std::path::Path;
 
     /// Real games, real foreground changes. `REPLAYRACK_TEST_GAMES` lists two game
     /// window handles (`a,b`), `REPLAYRACK_TEST_HOME` a window that is not a game and
@@ -1313,20 +1086,5 @@ mod tests {
         focus(home, "not a game");
         drop(handle);
         log("stopped");
-    }
-
-    #[test]
-    fn place_never_replaces() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = dir.path().join("a.part");
-        std::fs::write(&tmp, b"1").unwrap();
-        std::fs::create_dir(dir.path().join("G")).unwrap();
-        let first = place(&tmp, dir.path(), "G").unwrap();
-        std::fs::write(&tmp, b"2").unwrap();
-        let second = place(&tmp, dir.path(), "G").unwrap();
-        assert_ne!(first, second);
-        assert_eq!(std::fs::read(&first).unwrap(), b"1");
-        assert_eq!(std::fs::read(&second).unwrap(), b"2");
-        assert!(!tmp.exists());
     }
 }

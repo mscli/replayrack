@@ -4,7 +4,7 @@ A lightweight library browser for game recordings. It indexes folders, groups cl
 
 ![ReplayRack: browsing, searching and trimming clips](docs/demo.gif)
 
-Windows is the primary platform; Linux is supported (without the recorder).
+Windows is the primary platform; Linux is supported (the recorder on X11 sessions, see below).
 
 ## Features
 
@@ -18,14 +18,14 @@ Windows is the primary platform; Linux is supported (without the recorder).
 | Export for Discord | Re-encodes a clip to fit 10, 50 or 500 MB as `<name> (discord).mp4` next to it, lowering resolution and frame rate only when needed, and copies it to paste into a chat |
 | Stars | Star clips from the context menu; "Starred" in the toolbar shows only them. Stored next to the index cache; the files are not changed |
 | Hover preview | Optional scrubbing through frames while hovering |
-| Replay recorder | Windows. Keeps the last minutes of the game and saves them with a hotkey (see below) |
+| Replay recorder | Keeps the last minutes of the game and saves them with a hotkey (see below). Windows; Linux on X11 |
 | Updates | The version button (top right) checks for a new release on request, then downloads it, verifies its checksum and restarts into it. Nothing is checked otherwise |
 
 Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), M (next bookmark, Shift+M previous), Enter (save), Esc (close).
 
 Formats: mp4, mkv, webm, mov, avi.
 
-## Replay recorder (Windows)
+## Replay recorder
 
 Turn it on from the replay button in the toolbar. It records the game in the foreground and saves the last minutes into `<library>/<game>/` with a hotkey (Alt+F10 by default; NVIDIA's overlay also uses it, so another key may be needed).
 
@@ -35,6 +35,20 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 - **Bookmarks.** Alt+F8 marks the moment. Saved replays get a chapter at each mark; the editor shows them on its track and M jumps to the next one.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
 - **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
+
+### Linux
+
+The recorder works in X11 (Xorg) sessions. In a Wayland session it says so and records nothing; Wayland capture is planned.
+
+| | Linux (X11) |
+|---|---|
+| Games | As on Windows: the active window when it covers its monitor, or a program listed under `games` (`game.exe` works for Wine and Proton games) |
+| Capture | ffmpeg `x11grab`: the monitor for fullscreen games, the window otherwise. Encoded with NVENC or VA-API where available, libx264 otherwise |
+| Sound | The default output (everything that plays), not the game alone; the microphone from the default input, mixed or on its own track |
+| Hotkeys, bookmarks, saving | As on Windows |
+| Not yet | Wayland, the game's own sound, tray, autostart |
+
+Measured in a 4-core virtual machine without a GPU, recording a 1280x720 screen at 60 fps with libx264: ffmpeg used 33 % of one core and 190 MB; the recorder itself 0.1 % of one core.
 
 ### Cost
 
@@ -75,7 +89,7 @@ From the vendors' documentation.
 - `jwalk` for scanning, `notify` for watching, an index cache for instant start.
 - Thumbnails from the Explorer cache on Windows (ffmpeg for files Windows cannot decode) and ffmpeg on Linux, cached as WebP.
 - mpv over JSON IPC; the editor embeds mpv in a child window.
-- The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows) into a ring of 1-second segments, with WASAPI process loopback for sound.
+- The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows; `x11grab` on Linux) into a ring of 1-second segments, with WASAPI process loopback for sound (PulseAudio or PipeWire on Linux).
 
 ## Performance targets
 
@@ -98,12 +112,12 @@ sort = "date_desc"
 hover_preview = true
 save_mode = "fast"   # or "precise"
 
-[recorder]           # Windows
+[recorder]           # Windows, Linux (X11)
 enabled = false
 seconds = 300
 fps = 60
 codec = "h264"       # or "hevc"
-game_audio = true
+game_audio = true    # Linux: the desktop's sound
 microphone = false
 separate_microphone = false  # microphone on a second audio track
 full_volume = false  # ignore the volume mixer

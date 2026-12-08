@@ -52,6 +52,22 @@ jobs:
           REPLAYRACK_E2E: "1"
         run: cargo test --test recorder_e2e checker -- --ignored --nocapture
 
+  # The Linux recorder (x11grab, libx264) needs no GPU: its scenarios run on a
+  # virtual X display without a window manager.
+  e2e-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg xvfb libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - run: cargo build --example test_game
+      - name: Recorder scenarios
+        env:
+          REPLAYRACK_E2E: "1"
+        run: xvfb-run -a -s "-screen 0 1280x720x24" cargo test --test recorder_e2e_linux -- --ignored --test-threads=1 --nocapture
+
   package-windows:
     needs: check
     if: startsWith(github.ref, 'refs/tags/v')

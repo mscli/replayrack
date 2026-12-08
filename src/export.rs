@@ -137,6 +137,7 @@ fn encoder_args(encoder: Encoder, kbps: u32) -> Vec<String> {
         ],
         Encoder::Qsv => vec!["-c:v", "h264_qsv", "-preset", "medium"],
         Encoder::Amf => vec!["-c:v", "h264_amf", "-quality", "quality", "-rc", "vbr_peak"],
+        Encoder::Vaapi => vec!["-c:v", "h264_vaapi", "-rc_mode", "VBR"],
         Encoder::X264 => vec!["-c:v", "libx264", "-preset", "medium"],
     };
     args.extend(["-b:v", &rate, "-maxrate", &max, "-bufsize", &buf]);
@@ -166,6 +167,7 @@ pub fn args(
     ]
     .map(Into::into)
     .into();
+    args.extend(encoder.device_args().iter().map(OsString::from));
     for a in ["-ss", &secs(start), "-to", &secs(end), "-i"] {
         args.push(a.into());
     }
@@ -191,6 +193,13 @@ pub fn args(
     if let Some(f) = plan.fps {
         filters.push(format!("fps={f}"));
     }
+    // VA-API encodes frames uploaded to the GPU; the others take them as they are.
+    let pix_fmt: &[&str] = if encoder == Encoder::Vaapi {
+        filters.push("format=nv12,hwupload".into());
+        &[]
+    } else {
+        &["-pix_fmt", "yuv420p"]
+    };
     if !filters.is_empty() {
         args.push("-vf".into());
         args.push(filters.join(",").into());
@@ -199,9 +208,7 @@ pub fn args(
         args.push(a.into());
     }
     let audio = format!("{}k", plan.audio_kbps);
-    for a in [
-        "-pix_fmt",
-        "yuv420p",
+    for a in pix_fmt.iter().copied().chain([
         "-c:a",
         "aac",
         "-b:a",
@@ -213,7 +220,7 @@ pub fn args(
         "-f",
         "mp4",
         "-y",
-    ] {
+    ]) {
         args.push(a.into());
     }
     args.push(out.as_os_str().to_owned());

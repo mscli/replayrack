@@ -2469,6 +2469,7 @@ dependencies = [
  "egui-winit",
  "image",
  "jwalk",
+ "libc",
  "notify",
  "notify-debouncer-full",
  "nucleo-matcher",
@@ -2484,6 +2485,7 @@ dependencies = [
  "windows-core",
  "winit",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]

@@ -10,7 +10,10 @@
 //! frame: dropped, repeated and foreign frames show exactly. Frames are
 //! presented through a DXGI flip-model swap chain, as games do, so no capture
 //! sees one half drawn. Prints `hwnd <handle>` once the window is shown.
-//! Windows only.
+//!
+//! On Linux it is an X11 window (fullscreen through `_NET_WM_STATE`, or 960x600
+//! with `--windowed`) drawn from a back-buffer pixmap in one copy per frame, so no
+//! grab sees one half drawn. Prints `window <id>` once the window is mapped.
 
 #[path = "../tests/support/frame_code.rs"]
 mod frame_code;
@@ -212,7 +215,200 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("test_game runs on Windows only");
+    use frame_code::{encode, BARS, TICKS};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, InputFocus,
+        PropMode, Rectangle, WindowClass,
+    };
+    use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+
+    let mut args = std::env::args().skip(1);
+    let (mut id, mut windowed) = (1, false);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--id" => id = args.next().and_then(|v| v.parse().ok()).expect("--id N"),
+            "--windowed" => windowed = true,
+            other => panic!("unknown argument {other}"),
+        }
+    }
+
+    // The display may be busy for a moment when many clients come and go.
+    let mut tries = 0;
+    let (conn, screen) = loop {
+        match x11rb::connect(None) {
+            Ok(c) => break c,
+            Err(e) if tries < 20 => {
+                tries += 1;
+                eprintln!("test_game: connecting again: {e}");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => panic!("X display: {e}"),
+        }
+    };
+    let screen = &conn.setup().roots[screen];
+    let root = screen.root;
+    let (x, y, width, height): (i16, i16, u16, u16) = if windowed {
+        (20, 20, 960, 600)
+    } else {
+        (0, 0, screen.width_in_pixels, screen.height_in_pixels)
+    };
+    let window = conn.generate_id().unwrap();
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        x,
+        y,
+        width,
+        height,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(screen.black_pixel)
+            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+    )
+    .unwrap();
+    let atom = |name: &str| {
+        conn.intern_atom(false, name.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom
+    };
+    let title = format!("Test Game {id}");
+    conn.change_property8(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        title.as_bytes(),
+    )
+    .unwrap();
+    conn.change_property8(
+        PropMode::REPLACE,
+        window,
+        atom("_NET_WM_NAME"),
+        atom("UTF8_STRING"),
+        title.as_bytes(),
+    )
+    .unwrap();
+    conn.change_property8(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        b"test_game TestGame ",
+    )
+    .unwrap();
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        atom("_NET_WM_PID"),
+        AtomEnum::CARDINAL,
+        &[std::process::id()],
+    )
+    .unwrap();
+    if !windowed {
+        // A window manager, if any, makes it fullscreen; without one the size
+        // already covers the screen.
+        conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            atom("_NET_WM_STATE"),
+            AtomEnum::ATOM,
+            &[atom("_NET_WM_STATE_FULLSCREEN")],
+        )
+        .unwrap();
+    }
+    conn.map_window(window).unwrap();
+    conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+        .unwrap();
+    conn.flush().unwrap();
+    // Wait until it is shown, so a capture started right away finds it.
+    loop {
+        match conn.wait_for_event().unwrap() {
+            Event::MapNotify(e) if e.window == window => break,
+            Event::Expose(_) => break,
+            _ => {}
+        }
+    }
+    println!("window {window}");
+    let _ = std::io::stdout().flush();
+
+    // Drawn into a pixmap, shown in one copy.
+    let back = conn.generate_id().unwrap();
+    conn.create_pixmap(screen.root_depth, back, window, width, height)
+        .unwrap();
+    let (black, white) = (conn.generate_id().unwrap(), conn.generate_id().unwrap());
+    conn.create_gc(
+        black,
+        back,
+        &CreateGCAux::new().foreground(screen.black_pixel),
+    )
+    .unwrap();
+    conn.create_gc(
+        white,
+        back,
+        &CreateGCAux::new().foreground(screen.white_pixel),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let mut drawn = u32::MAX;
+    loop {
+        while let Ok(Some(event)) = conn.poll_for_event() {
+            match event {
+                Event::DestroyNotify(e) if e.window == window => return,
+                Event::Expose(_) => {
+                    let _ = conn.copy_area(back, window, black, 0, 0, 0, 0, width, height);
+                }
+                _ => {}
+            }
+        }
+        let tick = (start.elapsed().as_micros() * u128::from(TICKS) / 1_000_000) as u32;
+        if tick != drawn {
+            drawn = tick;
+            let all = Rectangle {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            conn.poly_fill_rectangle(back, black, &[all]).unwrap();
+            let bars: Vec<Rectangle> = encode(tick, id)
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, bit)| bit)
+                .map(|(i, _)| {
+                    let left = i32::from(width) * i as i32 / BARS as i32;
+                    let right = i32::from(width) * (i as i32 + 1) / BARS as i32;
+                    Rectangle {
+                        x: left as i16,
+                        y: 0,
+                        width: (right - left) as u16,
+                        height,
+                    }
+                })
+                .collect();
+            if !bars.is_empty() {
+                conn.poly_fill_rectangle(back, white, &bars).unwrap();
+            }
+            conn.copy_area(back, window, black, 0, 0, 0, 0, width, height)
+                .unwrap();
+            conn.flush().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() {
+    eprintln!("test_game runs on Windows and Linux only");
 }

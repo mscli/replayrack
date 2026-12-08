@@ -728,7 +728,12 @@ impl App {
             });
             ui.separator();
             changed |= ui
-                .checkbox(&mut settings.game_audio, "Game sound")
+                .checkbox(&mut settings.game_audio, Recorder::game_audio_label())
+                .on_hover_text(if cfg!(target_os = "linux") {
+                    "Everything playing on the default output; recording the game's                      sound alone is planned"
+                } else {
+                    "The game's process only"
+                })
                 .changed();
             changed |= ui
                 .checkbox(&mut settings.microphone, "Microphone")

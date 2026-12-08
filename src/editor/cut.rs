@@ -32,18 +32,41 @@ pub enum Encoder {
     Nvenc,
     Qsv,
     Amf,
+    /// Linux: AMD and Intel GPUs through VA-API.
+    Vaapi,
     X264,
 }
 
 impl Encoder {
-    const HARDWARE: [Encoder; 3] = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf];
+    /// The hardware encoders of this platform, in order of preference.
+    #[cfg(target_os = "linux")]
+    const HARDWARE: &'static [Encoder] = &[Encoder::Nvenc, Encoder::Vaapi];
+    #[cfg(not(target_os = "linux"))]
+    const HARDWARE: &'static [Encoder] = &[Encoder::Nvenc, Encoder::Qsv, Encoder::Amf];
 
     pub fn name(self) -> &'static str {
         match self {
             Encoder::Nvenc => "h264_nvenc",
             Encoder::Qsv => "h264_qsv",
             Encoder::Amf => "h264_amf",
+            Encoder::Vaapi => "h264_vaapi",
             Encoder::X264 => "libx264",
+        }
+    }
+
+    /// Input options that open the encoder's device, where it needs one.
+    pub fn device_args(self) -> &'static [&'static str] {
+        match self {
+            Encoder::Vaapi => &["-vaapi_device", "/dev/dri/renderD128"],
+            _ => &[],
+        }
+    }
+
+    /// Output options that hand the encoder frames in a format it takes.
+    fn frame_args(self) -> &'static [&'static str] {
+        match self {
+            Encoder::Vaapi => &["-vf", "format=nv12,hwupload"],
+            _ => &["-pix_fmt", "yuv420p"],
         }
     }
 
@@ -74,6 +97,7 @@ impl Encoder {
             Encoder::Amf => &[
                 "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22",
             ],
+            Encoder::Vaapi => &["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", "20"],
             Encoder::X264 => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"],
         }
     }
@@ -199,13 +223,17 @@ pub fn precise_args(
     encoder: Encoder,
 ) -> Vec<OsString> {
     let mut args = common(src, start, end);
+    args.splice(0..0, encoder.device_args().iter().map(OsString::from));
     for a in ["-map", "0:v:0", "-map", "0:a?"] {
         args.push(a.into());
     }
     for a in encoder.args() {
         args.push(a.into());
     }
-    for a in ["-pix_fmt", "yuv420p", "-c:a", "copy"] {
+    for a in encoder.frame_args() {
+        args.push(a.into());
+    }
+    for a in ["-c:a", "copy"] {
         args.push(a.into());
     }
     finish(&mut args, out, format);
@@ -272,14 +300,17 @@ pub fn best_encoder() -> Encoder {
             return Encoder::X264;
         };
         let list = String::from_utf8_lossy(&list);
-        listed_encoders(&list, &Encoder::HARDWARE)
+        listed_encoders(&list, Encoder::HARDWARE)
             .into_iter()
             .find(|&e| {
                 let mut cmd = Command::new("ffmpeg");
-                cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+                cmd.args(["-nostdin", "-v", "error"])
+                    .args(e.device_args())
+                    .args(["-f", "lavfi", "-i"])
                     .arg("color=c=black:s=256x144:r=30:d=0.2")
                     .args(e.args())
-                    .args(["-pix_fmt", "yuv420p", "-f", "null", "-"]);
+                    .args(e.frame_args())
+                    .args(["-f", "null", "-"]);
                 run_cancellable(&mut cmd, None).is_ok()
             })
             .unwrap_or(Encoder::X264)
@@ -303,9 +334,13 @@ pub fn can_encode(codec: crate::recorder::buffer::Codec, encoder: Encoder) -> bo
     }
     let ok = codec.encoder_name(encoder).is_some_and(|name| {
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        cmd.args(["-nostdin", "-v", "error"])
+            .args(encoder.device_args())
+            .args(["-f", "lavfi", "-i"])
             .arg("color=c=black:s=256x144:r=30:d=0.2")
-            .args(["-c:v", name, "-pix_fmt", "yuv420p", "-f", "null", "-"]);
+            .args(["-c:v", name])
+            .args(encoder.frame_args())
+            .args(["-f", "null", "-"]);
         run_cancellable(&mut cmd, None).is_ok()
     });
     if let Ok(mut k) = known.lock() {
@@ -707,11 +742,25 @@ mod tests {
         let list = " V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n \
                     V....D libx264              libx264 H.264\n \
                     V....D h264_amf             AMD AMF H.264 Encoder\n";
+        let wanted = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Vaapi];
         assert_eq!(
-            listed_encoders(list, &Encoder::HARDWARE),
+            listed_encoders(list, &wanted),
             [Encoder::Nvenc, Encoder::Amf]
         );
-        assert!(listed_encoders("", &Encoder::HARDWARE).is_empty());
+        assert!(listed_encoders("", &wanted).is_empty());
+        let vaapi = strings(precise_args(
+            Path::new("in.mp4"),
+            0.0,
+            3.0,
+            Path::new("o"),
+            "mp4",
+            Encoder::Vaapi,
+        ));
+        assert_eq!(&vaapi[..2], ["-vaapi_device", "/dev/dri/renderD128"]);
+        assert!(vaapi
+            .windows(2)
+            .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        assert!(!vaapi.contains(&"-pix_fmt".to_owned()));
     }
 
     #[test]
