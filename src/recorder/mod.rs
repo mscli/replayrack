@@ -35,6 +35,9 @@ pub struct Settings {
     pub microphone: bool,
     /// Saves a replay; for example `Alt+F10`.
     pub hotkey: String,
+    /// Marks the moment while recording; saved replays get a chapter there.
+    /// Empty: off.
+    pub bookmark_hotkey: String,
     /// Plays the system notification sound when a replay is saved.
     pub save_sound: bool,
     /// Program names (such as `game.exe`) that count as games even in a window.
@@ -53,6 +56,7 @@ impl Default for Settings {
             full_volume: false,
             microphone: false,
             hotkey: "Alt+F10".into(),
+            bookmark_hotkey: "Alt+F8".into(),
             save_sound: true,
             games: Vec::new(),
             run_in_tray: true,
@@ -76,6 +80,8 @@ pub enum Event {
     State(State),
     /// A replay was saved here.
     Saved(PathBuf),
+    /// The bookmark hotkey marked the moment.
+    Marked,
     /// Something failed; the text is shown to the user.
     Error(String),
 }

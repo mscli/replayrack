@@ -287,9 +287,58 @@ pub fn concat_list(runs: &[(String, &[Segment])]) -> String {
     text
 }
 
+/// Where marks land in a replay joined from `runs` (oldest first, as given to
+/// [`concat_list`]): each run's segments, with marks in that recording's time.
+/// Marks outside the joined segments are left out. Seconds from the start of the
+/// replay, in order. A mark up to a segment after the end (footage still being
+/// encoded) goes at the end.
+pub fn place_marks(runs: &[(&[Segment], &[f64])]) -> Vec<f64> {
+    let mut placed = Vec::new();
+    let mut offset = 0.0;
+    for (segments, marks) in runs {
+        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
+            continue;
+        };
+        let late = last.end + f64::from(SEGMENT_SECS);
+        for &m in marks.iter() {
+            if (first.start..=late).contains(&m) {
+                placed.push(offset + m.min(last.end) - first.start);
+            }
+        }
+        offset += covered(segments);
+    }
+    placed.sort_by(f64::total_cmp);
+    placed
+}
+
+/// An ffmetadata file with a chapter at each mark (seconds), for `-map_chapters`;
+/// `length` is the replay's length, where the last chapter ends. MP4 chapters
+/// cover the whole file, so a "Start" chapter comes before the first mark
+/// (otherwise that one would move to the start).
+pub fn chapters(marks: &[f64], length: f64) -> String {
+    let ms = |t: f64| (t * 1000.0).round() as u64;
+    let mut text = String::from(";FFMETADATA1\n");
+    let chapter = |text: &mut String, start: f64, end: f64, title: &str| {
+        text.push_str(&format!(
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={}\nEND={}\ntitle={title}\n",
+            ms(start),
+            ms(end)
+        ));
+    };
+    if let Some(&first) = marks.first().filter(|&&m| m > 0.001) {
+        chapter(&mut text, 0.0, first, "Start");
+    }
+    for (i, &m) in marks.iter().enumerate() {
+        let end = marks.get(i + 1).copied().unwrap_or(length).max(m + 0.001);
+        chapter(&mut text, m, end, &format!("Bookmark {}", i + 1));
+    }
+    text
+}
+
 /// ffmpeg arguments that join the segments listed in `list` (an ffconcat file in
-/// the working directory, see [`concat_list`]) into an MP4 at `out`.
-pub fn join_args(list: &str, out: &Path) -> Vec<OsString> {
+/// the working directory, see [`concat_list`]) into an MP4 at `out`, with the
+/// chapters of the ffmetadata file `chapters` (see [`chapters`]) if given.
+pub fn join_args(list: &str, chapters: Option<&str>, out: &Path) -> Vec<OsString> {
     let mut args = Vec::new();
     push(
         &mut args,
@@ -307,6 +356,12 @@ pub fn join_args(list: &str, out: &Path) -> Vec<OsString> {
         ],
     );
     push(&mut args, &["-i", list]);
+    if let Some(meta) = chapters {
+        push(
+            &mut args,
+            &["-f", "ffmetadata", "-i", meta, "-map_chapters", "1"],
+        );
+    }
     push(
         &mut args,
         &[
@@ -496,7 +551,7 @@ mod tests {
 
     #[test]
     fn join_command() {
-        let line = joined(&join_args("join.ffconcat", Path::new("out.part")));
+        let line = joined(&join_args("join.ffconcat", None, Path::new("out.part")));
         assert!(
             line.contains(
                 "-f concat -safe 0 -protocol_whitelist file,concat -i join.ffconcat -map 0 -c copy"
@@ -545,5 +600,121 @@ mod tests {
             replay_path(root, "Overwatch", at, |p| p == taken),
             Path::new("lib/Overwatch/Overwatch 2026-12-07 21-04-03 (2).mp4")
         );
+    }
+
+    fn span(start: f64, end: f64) -> Segment {
+        Segment {
+            file: String::new(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn marks_follow_the_joined_footage() {
+        // Two recordings: 10–20 s of the first, 3–8 s of the second.
+        let a = [span(10.0, 15.0), span(15.0, 20.0)];
+        let b = [span(3.0, 8.0)];
+        let placed = place_marks(&[(&a, &[5.0, 12.5, 20.0]), (&b, &[4.0, 9.0, 9.5])]);
+        // 5 s falls before what was joined, 9.5 s too long after; 9 s (just
+        // after the end) goes at the end.
+        assert_eq!(placed, [2.5, 10.0, 11.0, 15.0]);
+    }
+
+    #[test]
+    fn chapter_file() {
+        let text = chapters(&[2.5, 10.0], 15.0);
+        assert!(text.starts_with(";FFMETADATA1\n"));
+        assert!(text.contains("START=0\nEND=2500\ntitle=Start\n"), "{text}");
+        assert!(
+            text.contains("START=2500\nEND=10000\ntitle=Bookmark 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("START=10000\nEND=15000\ntitle=Bookmark 2\n"),
+            "{text}"
+        );
+        // A mark at the very start needs no "Start" chapter.
+        assert!(!chapters(&[0.0], 5.0).contains("Start"));
+        let line = joined(&join_args("j.ffconcat", Some("m.txt"), Path::new("o")));
+        assert!(
+            line.contains("-f ffmetadata -i m.txt -map_chapters 1"),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod real {
+    use super::*;
+    use std::process::Command;
+
+    /// Joins three 1-second segments with two bookmarks and reads the chapters
+    /// back. `cargo test -- --ignored joined_replay_has_chapters`
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn joined_replay_has_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = dir.path().join("ring");
+        std::fs::create_dir(&ring).unwrap();
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30:d=3",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-g",
+                "30",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+            ])
+            .args(["-segment_format", "mpegts", "-reset_timestamps", "0"])
+            .args(["-segment_list_type", "csv", "-segment_list"])
+            .arg(ring.join(LIST))
+            .arg(ring.join("seg%03d.ts"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
+        assert!(covered(&segments) > 2.5, "{segments:?}");
+        std::fs::write(
+            dir.path().join("j.ffconcat"),
+            concat_list(&[("ring".into(), &segments)]),
+        )
+        .unwrap();
+        let marks = place_marks(&[(&segments, &[0.5, 2.25])]);
+        std::fs::write(dir.path().join("m.txt"), chapters(&marks, 3.0)).unwrap();
+        let out = dir.path().join("out.mp4");
+        let status = Command::new("ffmpeg")
+            .args(join_args("j.ffconcat", Some("m.txt"), &out))
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "chapter=start_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let starts: Vec<f64> = String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        assert_eq!(starts, [0.0, 0.5, 2.25]);
     }
 }

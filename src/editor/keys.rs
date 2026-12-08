@@ -12,6 +12,8 @@ pub enum Command {
     Frame(bool),
     SetIn,
     SetOut,
+    /// To the next bookmark (`true`) or the previous one.
+    Bookmark(bool),
     Save,
     Close,
 }
@@ -35,6 +37,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Period if !mods.shift => Command::Frame(true),
         Key::I if !mods.shift => Command::SetIn,
         Key::O if !mods.shift => Command::SetOut,
+        Key::M => Command::Bookmark(!mods.shift),
         Key::Enter if !mods.shift => Command::Save,
         Key::Escape => Command::Close,
         _ => return None,
@@ -94,6 +97,11 @@ mod tests {
         assert_eq!(command_for(Key::Period, none), Some(Command::Frame(true)));
         assert_eq!(command_for(Key::I, none), Some(Command::SetIn));
         assert_eq!(command_for(Key::O, none), Some(Command::SetOut));
+        assert_eq!(command_for(Key::M, none), Some(Command::Bookmark(true)));
+        assert_eq!(
+            command_for(Key::M, Modifiers::SHIFT),
+            Some(Command::Bookmark(false))
+        );
         assert_eq!(command_for(Key::Enter, none), Some(Command::Save));
         assert_eq!(command_for(Key::Escape, none), Some(Command::Close));
         assert_eq!(command_for(Key::A, none), None);

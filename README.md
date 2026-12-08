@@ -21,7 +21,7 @@ Windows is the primary platform; Linux is supported (without the recorder).
 | Replay recorder | Windows. Keeps the last minutes of the game and saves them with a hotkey (see below) |
 | Updates | The version button (top right) checks for a new release on request, then downloads it, verifies its checksum and restarts into it. Nothing is checked otherwise |
 
-Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), Enter (save), Esc (close).
+Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), M (next bookmark, Shift+M previous), Enter (save), Esc (close).
 
 Formats: mp4, mkv, webm, mov, avi.
 
@@ -32,6 +32,7 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 - **Games.** A game is a window covering its monitor, or a program listed under `games`. Recording follows the game in the foreground and continues while another window is in front. Each game's footage is kept when switching, and a save joins it.
 - **Capture.** Fullscreen games are recorded from their monitor (DXGI Desktop Duplication), which leaves the game's own path to the display untouched, so there is no added input latency; recording pauses while the game is not in front. Games in a window use window capture. Nothing is loaded into the game. Encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
 - **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in.
+- **Bookmarks.** Alt+F8 marks the moment. Saved replays get a chapter at each mark; the editor shows them on its track and M jumps to the next one.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
 - **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
 
@@ -105,6 +106,7 @@ game_audio = true
 microphone = false
 full_volume = false  # ignore the volume mixer
 hotkey = "Alt+F10"
+bookmark_hotkey = "Alt+F8"  # empty: off
 save_sound = true
 run_in_tray = true   # closing the window keeps recording
 games = []           # programs that count as games in a window, such as "game.exe"

@@ -167,10 +167,21 @@ fn finish(args: &mut Vec<OsString>, out: &Path, format: &str) {
     args.push(out.as_os_str().to_owned());
 }
 
-/// Lossless stream copy of `start..end` (all streams).
+/// Lossless stream copy of `start..end` (all video and audio streams). Data
+/// streams are left out: an MP4's chapter track would be copied as one, beside
+/// the chapters the muxer writes, and keep the source's length.
 pub fn fast_args(src: &Path, start: f64, end: f64, out: &Path, format: &str) -> Vec<OsString> {
     let mut args = common(src, start, end);
-    for a in ["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"] {
+    for a in [
+        "-map",
+        "0",
+        "-map",
+        "-0:d?",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+    ] {
         args.push(a.into());
     }
     finish(&mut args, out, format);
@@ -426,6 +437,37 @@ pub fn place(tmp: &Path, name: impl Fn() -> PathBuf) -> Result<PathBuf, String> 
 }
 
 /// Keyframe times of the first video stream, read from packet flags (no decoding).
+/// Bookmark times of `src`: its chapter starts, without the "Start" chapter the
+/// recorder puts before the first bookmark.
+pub fn bookmarks(src: &Path, cancel: &AtomicBool) -> Vec<f64> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "chapter=start_time:chapter_tags=title",
+    ])
+    .args(["-of", "csv=p=0"])
+    .arg(src);
+    match run_cancellable(&mut cmd, Some(cancel)) {
+        Ok(out) => parse_bookmarks(&String::from_utf8_lossy(&out)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Parses ffprobe's `start_time,title` chapter lines.
+fn parse_bookmarks(text: &str) -> Vec<f64> {
+    let mut marks: Vec<f64> = text
+        .lines()
+        .filter_map(|line| {
+            let (start, title) = line.trim().split_once(',').unwrap_or((line.trim(), ""));
+            (title != "Start").then(|| start.parse().ok()).flatten()
+        })
+        .collect();
+    marks.sort_by(f64::total_cmp);
+    marks
+}
+
 pub fn keyframes(src: &Path, cancel: &AtomicBool) -> Vec<f64> {
     let mut cmd = Command::new("ffprobe");
     cmd.args(["-v", "error", "-select_streams", "v:0"])
@@ -445,6 +487,15 @@ mod tests {
         args.iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn bookmark_lines() {
+        let text = "0.000000,Start\n2.500000,Bookmark 1\n10.000000,Bookmark 2\n";
+        assert_eq!(parse_bookmarks(text), [2.5, 10.0]);
+        // Chapters made elsewhere count too.
+        assert_eq!(parse_bookmarks("0.000000,Intro\n"), [0.0]);
+        assert!(parse_bookmarks("").is_empty());
     }
 
     #[test]
@@ -498,6 +549,8 @@ mod tests {
                 "in.mp4",
                 "-map",
                 "0",
+                "-map",
+                "-0:d?",
                 "-c",
                 "copy",
                 "-avoid_negative_ts",

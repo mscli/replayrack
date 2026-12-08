@@ -72,6 +72,7 @@ pub struct App {
     recorder: Option<Recorder>,
     replay: Option<recorder::State>,
     hotkey_text: String,
+    bookmark_text: String,
     /// A notification waiting for the runner (a replay saved in the background).
     notice: Option<(String, String)>,
     /// Whether ReplayRack starts with Windows; read once, written on change.
@@ -176,6 +177,7 @@ impl App {
 
         Self {
             hotkey_text: config.recorder.hotkey.clone(),
+            bookmark_text: config.recorder.bookmark_hotkey.clone(),
             notice: None,
             start_with_windows: crate::autostart::enabled(),
             update: Arc::new(Mutex::new(UpdateState::Idle)),
@@ -250,6 +252,9 @@ impl App {
                     let msg = format!("Saved replay \u{201c}{name}\u{201d}");
                     self.message = Some((msg, Instant::now()));
                     self.notice = Some(("Replay saved".into(), name));
+                }
+                recorder::Event::Marked => {
+                    self.message = Some(("Moment marked".into(), Instant::now()));
                 }
                 recorder::Event::Error(e) => self.message = Some((e, Instant::now())),
             }
@@ -675,6 +680,7 @@ impl App {
         let (mut toggle, mut save_now, mut changed) = (false, false, false);
         let settings = &mut self.config.recorder;
         let hotkey_text = &mut self.hotkey_text;
+        let bookmark_text = &mut self.bookmark_text;
         let start_with_windows = &mut self.start_with_windows;
         let mut autostart_changed = false;
         ui.menu_button(egui::RichText::new(text).color(color), |ui| {
@@ -733,6 +739,18 @@ impl App {
                 let edit = ui.add(egui::TextEdit::singleline(hotkey_text).desired_width(110.0));
                 if edit.lost_focus() && hotkey_text.trim() != settings.hotkey {
                     settings.hotkey = hotkey_text.trim().to_owned();
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bookmark hotkey");
+                let edit = ui
+                    .add(egui::TextEdit::singleline(bookmark_text).desired_width(110.0))
+                    .on_hover_text(
+                        "Marks the moment; saved replays get a chapter there. Empty: off",
+                    );
+                if edit.lost_focus() && bookmark_text.trim() != settings.bookmark_hotkey {
+                    settings.bookmark_hotkey = bookmark_text.trim().to_owned();
                     changed = true;
                 }
             });

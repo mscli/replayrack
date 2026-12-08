@@ -123,7 +123,10 @@ struct Session {
     seek: Option<(f64, Instant)>,
     drag: Option<Drag>,
     keyframes: Vec<f64>,
-    keyframe_rx: Option<crossbeam_channel::Receiver<Vec<f64>>>,
+    /// Keyframes and bookmarks, probed in the background.
+    keyframe_rx: Option<crossbeam_channel::Receiver<(Vec<f64>, Vec<f64>)>>,
+    /// Bookmark times (the clip's chapters), for M and Shift+M.
+    marks: Vec<f64>,
     keyframe_cancel: Arc<AtomicBool>,
     strip: Option<StripLoader>,
     texture: Option<(StripSpec, TextureHandle)>,
@@ -390,7 +393,8 @@ impl Session {
             std::thread::Builder::new()
                 .name("keyframes".into())
                 .spawn(move || {
-                    let _ = tx.send(cut::keyframes(&path, &cancel));
+                    let keyframes = cut::keyframes(&path, &cancel);
+                    let _ = tx.send((keyframes, cut::bookmarks(&path, &cancel)));
                     ctx.request_repaint();
                 })
                 .expect("spawn keyframe probe");
@@ -413,6 +417,7 @@ impl Session {
             drag: None,
             keyframes: Vec::new(),
             keyframe_rx: Some(rx),
+            marks: Vec::new(),
             keyframe_cancel,
             strip: None,
             texture: None,
@@ -450,8 +455,9 @@ impl Session {
     /// Takes in what the workers and mpv reported.
     fn update(&mut self) {
         if let Some(rx) = &self.keyframe_rx {
-            if let Ok(k) = rx.try_recv() {
+            if let Ok((k, marks)) = rx.try_recv() {
                 self.keyframes = k;
+                self.marks = marks;
                 self.keyframe_rx = None;
             }
         }
@@ -520,6 +526,26 @@ impl Session {
             }
             Command::SetIn => self.trim.set_start(self.pos),
             Command::SetOut => self.trim.set_end(self.pos),
+            Command::Bookmark(forward) => {
+                // A small margin, so a second press moves on from a bookmark
+                // just reached.
+                let next = if forward {
+                    self.marks.iter().copied().find(|&m| m > self.pos + 0.05)
+                } else {
+                    self.marks
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&m| m < self.pos - 0.05)
+                };
+                match next {
+                    Some(t) => self.seek_to(t, true),
+                    None if self.marks.is_empty() => {
+                        self.notify("This clip has no bookmarks", false)
+                    }
+                    None => {}
+                }
+            }
             Command::Save | Command::Close => {}
         }
     }
@@ -1008,6 +1034,20 @@ impl Session {
             let grip = Rect::from_center_size(r.center(), Vec2::new(2.0, 14.0));
             painter.rect_filled(grip, CornerRadius::same(1), ON_ACCENT);
         }
+        // Bookmarks: small markers above the strip.
+        for &m in &self.marks {
+            let x = (x_of(m) * ppp).round() / ppp;
+            let top = track.top() - 9.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(x - 4.0, top),
+                    Pos2::new(x + 4.0, top),
+                    Pos2::new(x, top + 6.0),
+                ],
+                Color32::from_rgb(250, 204, 21),
+                Stroke::NONE,
+            ));
+        }
         // Playhead.
         let px = (x_of(self.pos) * ppp).round() / ppp;
         let line = Rect::from_min_max(
@@ -1095,7 +1135,7 @@ impl Session {
         let left = painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
         let hints = painter.layout_no_wrap(
             "Space play  \u{00b7}  \u{2190} \u{2192} 1 s (Shift 5 s)  \u{00b7}  , . frame  \u{00b7}  \
-             I / O in, out  \u{00b7}  Enter save  \u{00b7}  Esc close"
+             I / O in, out  \u{00b7}  M bookmark  \u{00b7}  Enter save  \u{00b7}  Esc close"
                 .to_owned(),
             FontId::proportional(12.0),
             WEAK,

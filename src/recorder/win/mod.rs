@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_COMMANDS: u32 = WM_APP + 1;
 const WM_FOREGROUND: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
+const BOOKMARK_ID: i32 = 2;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
@@ -156,6 +157,10 @@ struct Ring {
     /// Newest segments left out of replays: the seconds before a monitor capture
     /// paused, when something other than the game was on screen.
     cut: AtomicU32,
+    /// Wall time of stream time zero, in microseconds.
+    origin_us: u64,
+    /// Bookmarks, in stream seconds.
+    marks: Mutex<Vec<f64>>,
 }
 
 impl Ring {
@@ -234,6 +239,7 @@ struct Worker {
     /// Saves in progress, finished before the recorder stops.
     saves: Vec<JoinHandle<()>>,
     hotkey: Option<Hotkey>,
+    bookmark: Option<Hotkey>,
     /// Kills ffmpeg if ReplayRack exits without stopping it.
     job: Option<HANDLE>,
     sessions: u32,
@@ -253,6 +259,7 @@ impl Worker {
             away: 0,
             saves: Vec::new(),
             hotkey: None,
+            bookmark: None,
             job: kill_on_close_job(),
             sessions: 0,
         }
@@ -262,6 +269,7 @@ impl Worker {
         // Rings left behind by a previous run that ended abruptly.
         let _ = std::fs::remove_dir_all(&self.cache);
         self.register_hotkey();
+        self.register_bookmark();
         // SAFETY: the hook and timer belong to this thread and are removed below.
         let (hook, timer) = unsafe {
             (
@@ -286,6 +294,7 @@ impl Worker {
         // and -1 on error.
         'messages: while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             match msg.message {
+                WM_HOTKEY if msg.wParam.0 as i32 == BOOKMARK_ID => self.mark(),
                 WM_HOTKEY => self.save(),
                 WM_FOREGROUND => self.check(HWND(msg.wParam.0 as *mut _)),
                 WM_TIMER => self.health(),
@@ -315,6 +324,9 @@ impl Worker {
             if self.hotkey.is_some() {
                 let _ = UnregisterHotKey(None, HOTKEY_ID);
             }
+            if self.bookmark.is_some() {
+                let _ = UnregisterHotKey(None, BOOKMARK_ID);
+            }
             if let Some(job) = self.job {
                 let _ = CloseHandle(job);
             }
@@ -327,11 +339,35 @@ impl Worker {
             // SAFETY: unregistering this thread's hotkey.
             let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
         }
-        let text = self.settings.hotkey.clone();
-        let Some(key) = Hotkey::parse(&text) else {
+        self.hotkey = self.register(HOTKEY_ID, &self.settings.hotkey.clone());
+    }
+
+    fn register_bookmark(&mut self) {
+        if self.bookmark.take().is_some() {
+            // SAFETY: unregistering this thread's hotkey.
+            let _ = unsafe { UnregisterHotKey(None, BOOKMARK_ID) };
+        }
+        let text = self.settings.bookmark_hotkey.clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        if Hotkey::parse(&text).is_some()
+            && Hotkey::parse(&text) == Hotkey::parse(&self.settings.hotkey)
+        {
+            self.report.error(format!(
+                "{text} already saves replays; choose another bookmark hotkey"
+            ));
+            return;
+        }
+        self.bookmark = self.register(BOOKMARK_ID, &text);
+    }
+
+    /// Registers `text` as this thread's hotkey `id`; reports why it cannot be.
+    fn register(&self, id: i32, text: &str) -> Option<Hotkey> {
+        let Some(key) = Hotkey::parse(text) else {
             self.report
                 .error(format!("\u{201c}{text}\u{201d} is not a valid hotkey"));
-            return;
+            return None;
         };
         let mut mods = MOD_NOREPEAT;
         for (on, m) in [
@@ -345,20 +381,47 @@ impl Worker {
             }
         }
         // SAFETY: a thread hotkey; WM_HOTKEY arrives in this thread's queue.
-        match unsafe { RegisterHotKey(None, HOTKEY_ID, HOT_KEY_MODIFIERS(mods.0), key.vk) } {
-            Ok(()) => self.hotkey = Some(key),
-            Err(_) => self.report.error(format!(
-                "{text} is already used by another program (such as NVIDIA's Instant Replay). \
-                 Change the hotkey or free it there."
-            )),
+        match unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(mods.0), key.vk) } {
+            Ok(()) => Some(key),
+            Err(_) => {
+                self.report.error(format!(
+                    "{text} is already used by another program (such as NVIDIA's Instant Replay). \
+                     Change the hotkey or free it there."
+                ));
+                None
+            }
         }
+    }
+
+    /// Marks the moment in the recording, for a chapter in replays saved later.
+    fn mark(&mut self) {
+        let Some(s) = &self.session else {
+            self.report.error("No game is being recorded");
+            return;
+        };
+        let at = wall_us().saturating_sub(s.ring.origin_us) as f64 / 1e6;
+        if let Ok(mut marks) = s.ring.marks.lock() {
+            marks.push(at);
+        }
+        self.report.send(Event::Marked);
     }
 
     fn update(&mut self, settings: Settings, root: Option<PathBuf>) {
         self.root = root;
         let old = std::mem::replace(&mut self.settings, settings);
-        if old.hotkey != self.settings.hotkey {
-            self.register_hotkey();
+        if old.hotkey != self.settings.hotkey
+            || old.bookmark_hotkey != self.settings.bookmark_hotkey
+        {
+            // The bookmark key steps aside first, so a save hotkey moved onto it
+            // registers.
+            if self.bookmark.take().is_some() {
+                // SAFETY: unregistering this thread's hotkey.
+                let _ = unsafe { UnregisterHotKey(None, BOOKMARK_ID) };
+            }
+            if old.hotkey != self.settings.hotkey {
+                self.register_hotkey();
+            }
+            self.register_bookmark();
         }
         let capture_changed = old.fps != self.settings.fps
             || old.seconds != self.settings.seconds
@@ -443,6 +506,8 @@ impl Worker {
             format: (size.0, size.1, fps),
             recording: AtomicBool::new(true),
             cut: AtomicU32::new(0),
+            origin_us,
+            marks: Mutex::new(Vec::new()),
         });
         let capture = Capture {
             origin_us,
@@ -846,6 +911,7 @@ impl SaveJob {
         }
         // Newest footage first, until the length is covered.
         let mut runs: Vec<(String, Vec<Segment>)> = Vec::new();
+        let mut marks: Vec<Vec<f64>> = Vec::new();
         let mut left = f64::from(self.seconds);
         for ring in self.rings.iter().rev() {
             if left <= 0.0 {
@@ -860,8 +926,10 @@ impl SaveJob {
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default();
             runs.push((dir, picked));
+            marks.push(ring.marks.lock().map(|m| m.clone()).unwrap_or_default());
         }
         runs.reverse();
+        marks.reverse();
         if runs.iter().all(|r| r.1.is_empty()) {
             return Err("Nothing has been recorded yet".into());
         }
@@ -882,8 +950,21 @@ impl SaveJob {
         let list = format!("join-{}.ffconcat", SAVES.fetch_add(1, Ordering::Relaxed));
         std::fs::write(self.cache.join(&list), buffer::concat_list(&runs))
             .map_err(|e| format!("Could not save the replay: {e}"))?;
+        // Bookmarks become chapters.
+        let placed = buffer::place_marks(
+            &runs
+                .iter()
+                .zip(&marks)
+                .map(|((_, s), m)| (*s, m.as_slice()))
+                .collect::<Vec<_>>(),
+        );
+        let length: f64 = runs.iter().map(|(_, s)| buffer::covered(s)).sum();
+        let meta = format!("{list}.chapters");
+        let chapters = (!placed.is_empty()
+            && std::fs::write(self.cache.join(&meta), buffer::chapters(&placed, length)).is_ok())
+        .then_some(meta.as_str());
         let status = Command::new("ffmpeg")
-            .args(buffer::join_args(&list, &tmp))
+            .args(buffer::join_args(&list, chapters, &tmp))
             .current_dir(&self.cache)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -891,6 +972,7 @@ impl SaveJob {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         let _ = std::fs::remove_file(self.cache.join(&list));
+        let _ = std::fs::remove_file(self.cache.join(&meta));
         if !status.is_ok_and(|s| s.success()) || !std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
         {
             let _ = std::fs::remove_file(&tmp);
