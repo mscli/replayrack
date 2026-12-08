@@ -34,7 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE,
+    GetForegroundWindow, GetSystemMetrics, SetForegroundWindow, SetProcessDPIAware, ShowWindow,
+    SwitchToThisWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
 };
 
 /// Recording frame rate; the game's code advances `TICKS / FPS` per frame.
@@ -415,11 +416,12 @@ fn checker_reads_a_screen_recording() {
             "-framerate",
         ])
         .arg(FPS.to_string())
+        // The primary monitor, which the game fills: the desktop would take in
+        // other monitors, and the window alone shows no Direct3D drawing.
+        .args(primary_monitor_area())
         .args([
-            // The game's window, not the desktop: other monitors would shift
-            // the bars.
             "-i",
-            "title=Test Game",
+            "desktop",
             "-t",
             "4",
             "-c:v",
@@ -638,4 +640,24 @@ fn hevc_microphone_track_and_bookmark() {
     let steps = clip.steps();
     let repeated = steps.iter().filter(|&&s| s == 0).count();
     assert!(repeated * 2 < steps.len(), "{}", clip.summary());
+}
+
+/// gdigrab options for a band across the middle of the primary monitor (which
+/// starts at the desktop origin): the bars are read there, and a full 4K grab
+/// is too slow for the frame rate.
+fn primary_monitor_area() -> Vec<String> {
+    // SAFETY: plain queries; DPI aware, so the size is in pixels as gdigrab's.
+    let (w, h) = unsafe {
+        let _ = SetProcessDPIAware();
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let band = 96;
+    vec![
+        "-offset_x".into(),
+        "0".into(),
+        "-offset_y".into(),
+        (h / 2 - band / 2).to_string(),
+        "-video_size".into(),
+        format!("{w}x{band}"),
+    ]
 }

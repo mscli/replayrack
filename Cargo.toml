@@ -91,3 +91,10 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "
 name = "replayrack"
 path = "src/main.rs"
 
+
+# The test game draws with Direct3D 11, as games do; the app itself does not.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+] }
