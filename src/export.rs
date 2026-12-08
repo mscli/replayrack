@@ -243,6 +243,8 @@ fn run(
     cancel: &AtomicBool,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
+    // Checked here so a locked or missing clip says why, not as an ffprobe error.
+    std::fs::File::open(&job.src).map_err(|e| format!("Could not open the clip: {e}"))?;
     let info = probe(&job.src, cancel)?;
     let (start, end) = job.range.unwrap_or((0.0, info.seconds));
     let src = Source {
@@ -256,6 +258,8 @@ fn run(
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp =
         cut::temp_path(&output_path(&job.src, Path::exists).with_extension(format!("{n}.mp4")));
+    // Likewise a folder that cannot be written to (ffmpeg overwrites the file).
+    std::fs::File::create(&tmp).map_err(|e| format!("Could not save next to the clip: {e}"))?;
     let result = (|| {
         let mut encoder = cut::best_encoder();
         // A first try, then up to two at a bitrate lowered by how far over it was.
@@ -683,6 +687,33 @@ mod real {
         let (game, mic) = (level(440), level(880));
         println!("game {game} dB, microphone {mic} dB");
         assert!(game > -40.0 && mic > -40.0);
+    }
+
+    /// A clip another program has locked, and a folder that cannot be written
+    /// to: a plain reason, and nothing left behind.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn export_failures_say_why() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        make(&src, "testsrc2=s=640x360:r=30:d=3", &X264, false);
+        {
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&src)
+                .unwrap();
+            let e = export(&src, None, 10_000_000).unwrap_err();
+            assert!(e.starts_with("Could not open the clip"), "{e}");
+        }
+        let acl = |args: &[&str]| Command::new("icacls").arg(dir.path()).args(args).output();
+        assert!(acl(&["/deny", "*S-1-1-0:(W,AD)"]).unwrap().status.success());
+        let e = export(&src, None, 10_000_000).unwrap_err();
+        let _ = acl(&["/remove:d", "*S-1-1-0"]);
+        assert!(e.starts_with("Could not save next to the clip"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Two exports of one clip at once each make a whole file of their own.
