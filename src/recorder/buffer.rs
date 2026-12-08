@@ -140,6 +140,12 @@ fn push(args: &mut Vec<OsString>, items: &[&str]) {
 /// Video encoder options for recording: about the quality of NVIDIA's "high"
 /// setting, capped so a busy scene cannot flood the disk. A keyframe starts every
 /// segment. The quality numbers differ per codec, as their scales do.
+///
+/// No B-frames on NVENC: with them, submitting a frame stalls until the encoder
+/// has a group to reorder, and ffmpeg holds only two frames between the capture
+/// and the encoder, so the capture waits and Desktop Duplication (which keeps
+/// only the latest frame) loses frames (a quarter of them on a 4K monitor,
+/// visible as judder in fullscreen recordings).
 fn encoder_args(encoder: Encoder, codec: Codec, fps: u32) -> Vec<String> {
     let gop = (fps * SEGMENT_SECS).to_string();
     let name = codec.encoder_name(encoder).unwrap_or("libx264");
@@ -165,6 +171,8 @@ fn encoder_args(encoder: Encoder, codec: Codec, fps: u32) -> Vec<String> {
             "120M",
             "-forced-idr",
             "1",
+            "-bf",
+            "0",
         ],
         Encoder::Amf => vec![
             "-c:v",
@@ -601,6 +609,7 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("-g 60 -keyint_min 60 -force_key_frames expr:gte(t,n_forced*1)"));
+        assert!(line.contains("-forced-idr 1 -bf 0 -g 60"), "{line}");
         assert!(line.contains("-c:a aac"));
         assert!(line.contains("-segment_wrap 320") && line.ends_with("seg%03d.ts"));
 

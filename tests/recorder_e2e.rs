@@ -422,6 +422,10 @@ fn checker_reads_a_screen_recording() {
         .args([
             "-i",
             "desktop",
+            // Constant rate: a grab too slow for it (software rendering on CI)
+            // repeats frames instead of shortening the clip.
+            "-r",
+            "60",
             "-t",
             "4",
             "-c:v",

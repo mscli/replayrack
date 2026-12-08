@@ -30,10 +30,9 @@ pub fn decode(levels: &[u8; BARS]) -> Option<(u32, u32)> {
             _ => return None,
         }
     }
-    value
-        .count_ones()
-        .is_multiple_of(2)
-        .then_some((value & 0xF_FFFF, (value >> 20) & 7))
+    // Ids start at 1: an all-black screen would read as tick 0 of game 0.
+    let id = (value >> 20) & 7;
+    (value.count_ones().is_multiple_of(2) && id != 0).then_some((value & 0xF_FFFF, id))
 }
 
 #[cfg(test)]
@@ -53,5 +52,6 @@ mod tests {
         let mut flipped = encode(5, 1).map(|b| if b { 235 } else { 16 });
         flipped[3] = 251 - flipped[3];
         assert_eq!(decode(&flipped), None);
+        assert_eq!(decode(&[16; BARS]), None);
     }
 }
