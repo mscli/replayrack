@@ -1,14 +1,19 @@
-//! The recorder thread on Linux (X11). It sleeps on the X connection, a wake-up
-//! pipe for commands from the UI and a one-second health timer: the window manager
-//! reports active window changes as `_NET_ACTIVE_WINDOW` property events (no
-//! polling), hotkeys arrive as key events of grabs on the root window, and one
-//! capture session per game runs ffmpeg (`x11grab` and PulseAudio inputs) filling
-//! the segment ring.
+//! The recorder on Linux: one thread, an X11 or a Wayland worker by session.
 //!
-//! Wayland sessions are reported as unsupported: the X server of a Wayland desktop
-//! sees neither its windows nor its screen.
+//! The X11 worker here sleeps on the X connection, a wake-up pipe for commands
+//! from the UI and a one-second health timer: the window manager reports active
+//! window changes as `_NET_ACTIVE_WINDOW` property events (no polling), hotkeys
+//! arrive as key events of grabs on the root window, and one capture session per
+//! game runs ffmpeg (`x11grab` and PulseAudio inputs) filling the segment ring.
+//! The Wayland worker (`wayland`) records the screen the portal grants. Both
+//! share the footage kept between recordings, the saving and the game's sound
+//! through PipeWire (`pw`).
 
 mod game;
+mod portal;
+mod procs;
+mod pw;
+mod wayland;
 
 use super::buffer::{self, X11Capture, X11Source};
 use super::save::{self, wall_us, Ring, SaveJob};
@@ -19,7 +24,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +40,23 @@ use x11rb::rust_connection::RustConnection;
 enum Request {
     Update(Settings, Option<PathBuf>),
     Save,
+    /// A bookmark from a portal hotkey.
+    Mark,
     Stop,
+    /// PipeWire graph changes.
+    Graph(pw::Batch),
+    /// The compositor ended the screen share.
+    Closed,
+    /// The portal answered the request for a screen to record.
+    Screen(Result<portal::ScreenCast, String>),
+}
+
+/// What helper threads need to reach the worker: the command channel and the
+/// pipe that wakes it.
+#[derive(Clone)]
+struct Shared {
+    tx: Sender<Request>,
+    wake: Arc<Mutex<UnixStream>>,
 }
 
 /// The UI side: commands in, events out.
@@ -43,7 +64,7 @@ pub struct Handle {
     tx: Sender<Request>,
     events: Receiver<Event>,
     /// Written to wake the worker.
-    wake: Mutex<UnixStream>,
+    wake: Arc<Mutex<UnixStream>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -58,17 +79,26 @@ impl Handle {
         let (events_tx, events) = unbounded();
         let (wake, woken) = UnixStream::pair().ok()?;
         woken.set_nonblocking(true).ok()?;
+        let wake = Arc::new(Mutex::new(wake));
+        let shared = Shared {
+            tx: tx.clone(),
+            wake: wake.clone(),
+        };
         let thread = std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
                 let report = Reporter { tx: events_tx, ctx };
-                Worker::new(settings, root, cache, report).run(&rx, woken);
+                if wayland_session() {
+                    wayland::Worker::new(settings, root, cache, report, shared).run(&rx, woken);
+                } else {
+                    Worker::new(settings, root, cache, report, shared).run(&rx, woken);
+                }
             })
             .ok()?;
         Some(Self {
             tx,
             events,
-            wake: Mutex::new(wake),
+            wake,
             thread: Some(thread),
         })
     }
@@ -129,24 +159,160 @@ const STABLE: Duration = Duration::from_secs(60);
 const AWAY_TICKS: u32 = 2;
 const TICK: Duration = Duration::from_secs(1);
 
+/// Whether this is a Wayland session: the X server of a Wayland desktop sees
+/// neither its windows nor its screen, so the Wayland worker records instead.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland")
+}
+
 /// The X display to record, or why there is none.
 fn x11_display() -> Result<String, String> {
-    let display = std::env::var("DISPLAY")
+    match std::env::var("DISPLAY")
         .ok()
-        .filter(|d| !d.trim().is_empty());
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland");
-    match display {
-        _ if wayland => Err("Recording needs an X11 session for now; this is a Wayland \
-                             session. Log in with your desktop's X11 (Xorg) session to \
-                             record. Wayland support is planned."
-            .into()),
+        .filter(|d| !d.trim().is_empty())
+    {
         Some(d) => Ok(d),
-        None => Err(
-            "Recording needs an X11 session: no display was found (DISPLAY is not \
-                     set)."
-                .into(),
-        ),
+        None => Err("Recording needs a display: none was found (DISPLAY is not set).".into()),
+    }
+}
+
+/// Starts a capture process: at low priority, so the game keeps the CPU, and
+/// dying with ReplayRack however it ends.
+fn spawn_capture(cmd: &mut Command) -> std::io::Result<Child> {
+    let parent = std::process::id();
+    // SAFETY: only async-signal-safe calls, before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() != parent as libc::pid_t {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+/// The codec to record with `encoder`: the chosen one if the GPU can encode
+/// it, H.264 otherwise (said once, `warned`).
+fn codec_for(
+    settings: &Settings,
+    encoder: cut::Encoder,
+    warned: &mut bool,
+    report: &Reporter,
+) -> buffer::Codec {
+    let wanted = settings.codec;
+    if wanted == buffer::Codec::H264 || cut::can_encode(wanted, encoder) {
+        return wanted;
+    }
+    if !*warned {
+        *warned = true;
+        report.error(format!(
+            "This GPU cannot record {}; recording H.264",
+            wanted.label()
+        ));
+    }
+    buffer::Codec::H264
+}
+
+/// Footage kept between recordings, and the saves in progress.
+#[derive(Default)]
+struct Footage {
+    /// Earlier recordings, oldest first: games switched away from, and the
+    /// last game after it closed, so that it can still be saved.
+    past: Vec<Arc<Ring>>,
+    /// Saves in progress, finished before the recorder stops.
+    saves: Vec<JoinHandle<()>>,
+}
+
+impl Footage {
+    /// Keeps a finished recording for saves.
+    fn keep(&mut self, ring: Arc<Ring>, seconds: u32) {
+        self.past.push(ring);
+        self.prune(seconds);
+    }
+
+    /// The rings a save of `pid`'s game would use, oldest first; `current` is
+    /// the recording in progress.
+    fn of(&self, current: Option<&Arc<Ring>>, pid: u32, seconds: u32) -> Vec<Arc<Ring>> {
+        let mut rings: Vec<&Arc<Ring>> = self.past.iter().filter(|r| r.pid == pid).collect();
+        if let Some(r) = current.filter(|r| r.pid == pid) {
+            rings.push(r);
+        }
+        save::footage(rings, seconds)
+    }
+
+    /// Drops kept footage that no save can use any more.
+    fn prune(&mut self, seconds: u32) {
+        let mut keep: Vec<Arc<Ring>> = Vec::new();
+        let mut pids: Vec<u32> = self.past.iter().map(|r| r.pid).collect();
+        pids.dedup();
+        for pid in pids {
+            for ring in self.of(None, pid, seconds) {
+                if !keep.iter().any(|k| Arc::ptr_eq(k, &ring)) {
+                    keep.push(ring);
+                }
+            }
+        }
+        self.past.retain(|r| keep.iter().any(|k| Arc::ptr_eq(k, r)));
+    }
+
+    /// Saves the recording in progress, or the last one if none is (it just
+    /// closed or crashed).
+    fn save(
+        &mut self,
+        current: Option<&Arc<Ring>>,
+        root: Option<PathBuf>,
+        cache: &Path,
+        settings: &Settings,
+        report: &Reporter,
+    ) {
+        let Some(root) = root else {
+            report.error("Choose a library folder to save replays into");
+            return;
+        };
+        let pid = match (current, self.past.last()) {
+            (Some(r), _) => r.pid,
+            (None, Some(r)) => r.pid,
+            (None, None) => {
+                report.error("No game has been recorded yet");
+                return;
+            }
+        };
+        let job = SaveJob {
+            rings: self.of(current, pid, settings.seconds),
+            cache: cache.to_owned(),
+            seconds: settings.seconds,
+            root,
+            sound: settings.save_sound,
+        };
+        let report = report.clone();
+        self.saves.retain(|t| !t.is_finished());
+        if let Ok(t) = std::thread::Builder::new()
+            .name("replay-save".into())
+            .spawn(move || match job.run() {
+                Ok(path) => {
+                    if job.sound {
+                        play_sound();
+                    }
+                    report.send(Event::Saved(path));
+                }
+                Err(e) => report.error(e),
+            })
+        {
+            self.saves.push(t);
+        }
+    }
+
+    /// Waits for the saves (a replay being saved still reads its footage) and
+    /// lets the footage go.
+    fn finish(&mut self) {
+        for t in self.saves.drain(..) {
+            let _ = t.join();
+        }
+        self.past.clear();
     }
 }
 
@@ -182,21 +348,21 @@ struct Worker {
     /// Parent of the session directories.
     cache: PathBuf,
     report: Reporter,
+    shared: Shared,
     session: Option<Session>,
-    /// Footage of earlier recordings, oldest first: games switched away from, and
-    /// the last game after it closed, so that it can still be saved.
-    past: Vec<Arc<Ring>>,
+    footage: Footage,
     /// A game whose capture failed, retried a few times.
     failed: Option<Failure>,
     /// Seconds in a row the recorded fullscreen game has not been in front.
     away: u32,
-    /// Saves in progress, finished before the recorder stops.
-    saves: Vec<JoinHandle<()>>,
     hotkey: Option<Grab>,
     bookmark: Option<Grab>,
     /// The chosen codec turned out unsupported, and the user was told.
     codec_warned: bool,
     sessions: u32,
+    /// The game's sound through PipeWire, where it is there.
+    audio: pw::Audio,
+    monitor: Option<pw::Monitor>,
 }
 
 /// The X connection and what was learnt about the display.
@@ -210,21 +376,29 @@ struct X {
 }
 
 impl Worker {
-    fn new(settings: Settings, root: Option<PathBuf>, cache: PathBuf, report: Reporter) -> Self {
+    fn new(
+        settings: Settings,
+        root: Option<PathBuf>,
+        cache: PathBuf,
+        report: Reporter,
+        shared: Shared,
+    ) -> Self {
         Self {
             settings,
             root,
             cache,
             report,
+            shared,
             session: None,
-            past: Vec::new(),
+            footage: Footage::default(),
             failed: None,
             away: 0,
-            saves: Vec::new(),
             hotkey: None,
             bookmark: None,
             codec_warned: false,
             sessions: 0,
+            audio: pw::Audio::new(),
+            monitor: None,
         }
     }
 
@@ -247,6 +421,15 @@ impl Worker {
         };
         self.register_hotkey(&x);
         self.register_bookmark(&x);
+        self.monitor = pw::Monitor::start(
+            {
+                let tx = self.shared.tx.clone();
+                move |batch| {
+                    let _ = tx.send(Request::Graph(batch));
+                }
+            },
+            self.shared.wake.clone(),
+        );
         self.report.send(Event::State(State::Waiting));
         self.check(&x, game::active_window(&x.conn, x.root, &x.atoms));
 
@@ -284,6 +467,13 @@ impl Worker {
                     match command {
                         Request::Update(settings, root) => self.update(&x, settings, root),
                         Request::Save => self.save(),
+                        Request::Mark => self.mark(),
+                        Request::Graph(batch) => {
+                            for m in self.audio.apply(&batch) {
+                                self.report.error(m);
+                            }
+                        }
+                        Request::Closed | Request::Screen(_) => {}
                         Request::Stop => break 'run,
                     }
                 }
@@ -300,11 +490,7 @@ impl Worker {
         }
 
         self.stop_session(false);
-        // A replay being saved still reads its footage.
-        for t in self.saves.drain(..) {
-            let _ = t.join();
-        }
-        self.past.clear();
+        self.footage.finish();
         ungrab(&x, self.hotkey.take());
         ungrab(&x, self.bookmark.take());
         let _ = x.conn.flush();
@@ -467,7 +653,7 @@ impl Worker {
             || old.codec != self.settings.codec;
         if capture_changed {
             // Footage in the old format cannot join the new.
-            self.past.clear();
+            self.footage.past.clear();
             if let Some(game) = self.session.as_ref().map(|s| s.game.clone()) {
                 self.stop_session(false);
                 self.start_session(x, game);
@@ -517,7 +703,8 @@ impl Worker {
     fn start_session(&mut self, x: &X, game: game::Game) {
         self.stop_session(true);
         // A closed game's footage is kept only until another game is recorded.
-        self.past
+        self.footage
+            .past
             .retain(|r| r.pid == game.pid || game::running(r.pid));
         self.sessions += 1;
         let dir = self
@@ -551,7 +738,17 @@ impl Worker {
         };
         self.away = 0;
         let encoder = cut::best_encoder();
-        let codec = self.codec_for(encoder);
+        let codec = codec_for(
+            &self.settings,
+            encoder,
+            &mut self.codec_warned,
+            &self.report,
+        );
+        let game_device = if desktop_audio {
+            self.audio.game_device()
+        } else {
+            buffer::DEFAULT_MONITOR.into()
+        };
         let ring = Arc::new(Ring {
             dir: dir.clone(),
             pid: game.pid,
@@ -573,6 +770,7 @@ impl Worker {
             encoder,
             codec,
             desktop_audio,
+            game_device,
             microphone,
             mic_track,
             dir: dir.clone(),
@@ -585,27 +783,26 @@ impl Worker {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log.map_or_else(Stdio::null, Stdio::from));
-        let parent = std::process::id();
-        // SAFETY: only async-signal-safe calls, before exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                // The game keeps priority for the CPU.
-                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                // Dies with ReplayRack, however it ends.
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                if libc::getppid() != parent as libc::pid_t {
-                    libc::_exit(1);
-                }
-                Ok(())
-            });
-        }
-        let child = match cmd.spawn() {
+        let child = match spawn_capture(&mut cmd) {
             Ok(c) => c,
             Err(e) => {
                 self.report.error(format!("Could not start ffmpeg: {e}"));
                 return;
             }
         };
+        if desktop_audio || microphone {
+            let file = game::process_exe(game.pid)
+                .map(|e| e.file)
+                .unwrap_or_default();
+            self.audio.start(
+                child.id(),
+                Some(pw::GameId {
+                    pid: game.pid,
+                    file,
+                }),
+                microphone,
+            );
+        }
         self.report.send(Event::State(State::Recording {
             game: game.name.clone(),
         }));
@@ -619,23 +816,6 @@ impl Worker {
         });
     }
 
-    /// The codec to record with `encoder`: the chosen one if the GPU can encode
-    /// it, H.264 otherwise (said once).
-    fn codec_for(&mut self, encoder: cut::Encoder) -> buffer::Codec {
-        let wanted = self.settings.codec;
-        if wanted == buffer::Codec::H264 || cut::can_encode(wanted, encoder) {
-            return wanted;
-        }
-        if !self.codec_warned {
-            self.codec_warned = true;
-            self.report.error(format!(
-                "This GPU cannot record {}; recording H.264",
-                wanted.label()
-            ));
-        }
-        buffer::Codec::H264
-    }
-
     /// Stops the recording. With `keep`, its footage stays available to saves.
     fn stop_session(&mut self, keep: bool) {
         let Some(mut s) = self.session.take() else {
@@ -643,36 +823,12 @@ impl Worker {
         };
         let _ = s.child.kill();
         let _ = s.child.wait();
+        self.audio.stop();
         s.ring.recording.store(false, Ordering::Relaxed);
         if keep && !s.ring.segments().is_empty() {
-            self.past.push(s.ring);
-            self.prune();
+            self.footage.keep(s.ring, self.settings.seconds);
         }
         self.report.send(Event::State(State::Waiting));
-    }
-
-    /// The rings a save of `pid`'s game would use, oldest first.
-    fn footage(&self, pid: u32) -> Vec<Arc<Ring>> {
-        let mut rings: Vec<&Arc<Ring>> = self.past.iter().filter(|r| r.pid == pid).collect();
-        if let Some(s) = self.session.as_ref().filter(|s| s.game.pid == pid) {
-            rings.push(&s.ring);
-        }
-        save::footage(rings, self.settings.seconds)
-    }
-
-    /// Drops kept footage that no save can use any more.
-    fn prune(&mut self) {
-        let mut keep: Vec<Arc<Ring>> = Vec::new();
-        let mut pids: Vec<u32> = self.past.iter().map(|r| r.pid).collect();
-        pids.dedup();
-        for pid in pids {
-            for ring in self.footage(pid) {
-                if !keep.iter().any(|k| Arc::ptr_eq(k, &ring)) {
-                    keep.push(ring);
-                }
-            }
-        }
-        self.past.retain(|r| keep.iter().any(|k| Arc::ptr_eq(k, r)));
     }
 
     /// Once a second: notices a capture that ended, a closed game and a changed
@@ -761,6 +917,9 @@ impl Worker {
                 }
             }
         }
+        for m in self.audio.tick() {
+            self.report.error(m);
+        }
         // With a window manager, a change arrived as an event already; without
         // one, this is how a game is noticed.
         if !x.wm || self.session.is_none() {
@@ -771,42 +930,14 @@ impl Worker {
     /// Saves the game being recorded, or the last one if none is (it just closed
     /// or crashed).
     fn save(&mut self) {
-        let Some(root) = self.root.clone() else {
-            self.report
-                .error("Choose a library folder to save replays into");
-            return;
-        };
-        let pid = match (&self.session, self.past.last()) {
-            (Some(s), _) => s.game.pid,
-            (None, Some(r)) => r.pid,
-            (None, None) => {
-                self.report.error("No game has been recorded yet");
-                return;
-            }
-        };
-        let job = SaveJob {
-            rings: self.footage(pid),
-            cache: self.cache.clone(),
-            seconds: self.settings.seconds,
-            root,
-            sound: self.settings.save_sound,
-        };
-        let report = self.report.clone();
-        self.saves.retain(|t| !t.is_finished());
-        if let Ok(t) = std::thread::Builder::new()
-            .name("replay-save".into())
-            .spawn(move || match job.run() {
-                Ok(path) => {
-                    if job.sound {
-                        play_sound();
-                    }
-                    report.send(Event::Saved(path));
-                }
-                Err(e) => report.error(e),
-            })
-        {
-            self.saves.push(t);
-        }
+        let current = self.session.as_ref().map(|s| &s.ring);
+        self.footage.save(
+            current,
+            self.root.clone(),
+            &self.cache,
+            &self.settings,
+            &self.report,
+        );
     }
 }
 
@@ -897,5 +1028,6 @@ mod tests {
         // Decided from the environment of this process; both outcomes are valid
         // here, only a panic is not.
         let _ = x11_display();
+        let _ = wayland_session();
     }
 }

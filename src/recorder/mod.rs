@@ -11,8 +11,11 @@
 //! Nothing runs while the recorder is off.
 //!
 //! On Linux (X11 sessions) the screen is read by ffmpeg's `x11grab`, the active
-//! window comes from the window manager, hotkeys are key grabs and the sound is
-//! the default output's monitor (everything that plays), not the game's alone.
+//! window comes from the window manager and hotkeys are key grabs. On Wayland
+//! the screen comes from the ScreenCast portal's PipeWire stream, recorded while
+//! the recorder is on, and hotkeys from the GlobalShortcuts portal. The game's
+//! sound is its PipeWire streams (the desktop's sound until they appear, or
+//! without PipeWire).
 
 pub mod buffer;
 #[cfg(target_os = "linux")]
@@ -37,8 +40,8 @@ pub struct Settings {
     /// Video codec. HEVC needs a GPU encoder that supports it; without one,
     /// H.264 is recorded.
     pub codec: buffer::Codec,
-    /// Sound of the game's process (and its child processes) only. On Linux, the
-    /// default output (everything that plays).
+    /// Sound of the game's process (and its child processes) only. On Linux
+    /// without PipeWire, the default output (everything that plays).
     pub game_audio: bool,
     /// Records the game at its own loudness instead of its level in the Windows
     /// volume mixer. Off: replays sound as loud as the game did.
@@ -166,11 +169,7 @@ impl Recorder {
 
     /// What sound `Settings::game_audio` records here.
     pub fn game_audio_label() -> &'static str {
-        if cfg!(target_os = "linux") {
-            "Desktop sound"
-        } else {
-            "Game sound"
-        }
+        "Game sound"
     }
 
     /// Starts watching for games. Replays are saved under `root`. `cache` holds the

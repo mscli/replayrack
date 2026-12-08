@@ -15,6 +15,11 @@
 //! `REPLAYRACK_E2E_AUDIO=1` also runs the sound test (needs a PulseAudio or
 //! PipeWire server with a default output and input; the VM uses null sinks).
 //! `REPLAYRACK_E2E_CPU=1` also measures the cost of a 30-second recording.
+//!
+//! The `wayland_*` scenarios run instead when `REPLAYRACK_E2E_WAYLAND=1`: inside
+//! a Wayland session with the ScreenCast portal and PipeWire, where the test
+//! game runs under Xwayland. `scripts/wayland-e2e.sh` sets one up headless
+//! (sway) and runs them.
 
 #![cfg(target_os = "linux")]
 
@@ -46,11 +51,33 @@ fn enabled() -> bool {
     if !on {
         eprintln!("skipped: set REPLAYRACK_E2E=1 (needs an X display of its own)");
     }
-    // The recorder refuses Wayland sessions; these tests run on their own X
-    // display whatever desktop started them.
+    if wayland_asked() {
+        eprintln!("skipped: a Wayland run");
+        return false;
+    }
+    // The recorder records Wayland sessions through the portal; these tests
+    // run on their own X display whatever desktop started them.
     std::env::remove_var("WAYLAND_DISPLAY");
     std::env::set_var("XDG_SESSION_TYPE", "x11");
     on
+}
+
+fn wayland_asked() -> bool {
+    std::env::var_os("REPLAYRACK_E2E_WAYLAND").is_some_and(|v| v == "1")
+}
+
+/// Skips the test unless a Wayland run was asked for.
+fn wayland_enabled() -> bool {
+    if !wayland_asked() {
+        eprintln!("skipped: set REPLAYRACK_E2E_WAYLAND=1 (see scripts/wayland-e2e.sh)");
+        return false;
+    }
+    assert!(
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty()),
+        "no Wayland display"
+    );
+    std::env::set_var("XDG_SESSION_TYPE", "wayland");
+    true
 }
 
 fn x11() -> (RustConnection, Window) {
@@ -150,6 +177,8 @@ struct Rec {
     _cache: tempfile::TempDir,
     started: Instant,
     errors: Vec<String>,
+    /// Events polled but not yet looked at.
+    pending: std::collections::VecDeque<Event>,
 }
 
 impl Rec {
@@ -187,6 +216,7 @@ impl Rec {
             _cache: cache,
             started: Instant::now(),
             errors: Vec::new(),
+            pending: std::collections::VecDeque::new(),
         }
     }
 
@@ -201,8 +231,9 @@ impl Rec {
         mut want: impl FnMut(&Event) -> bool,
     ) -> Option<Event> {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            for e in self.recorder.as_ref().unwrap().poll() {
+        loop {
+            // Events after the wanted one wait for the next call.
+            while let Some(e) = self.pending.pop_front() {
                 self.log(&format!("{e:?}"));
                 if let Event::Error(msg) = &e {
                     self.errors.push(msg.clone());
@@ -211,9 +242,12 @@ impl Rec {
                     return Some(e);
                 }
             }
+            if Instant::now() >= deadline {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(50));
+            self.pending.extend(self.recorder.as_ref().unwrap().poll());
         }
-        None
     }
 
     /// Lets `secs` pass, logging events.
@@ -274,6 +308,11 @@ impl Drop for Rec {
     fn drop(&mut self) {
         // Stops recording before the folders are removed.
         drop(self.recorder.take());
+        if wayland_asked() {
+            // The portal backend tears the share down after the session
+            // closes; a share asked for meanwhile may never start.
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 }
 
@@ -396,7 +435,8 @@ impl Clip {
     }
 }
 
-/// The ffmpeg processes recording right now: their pids and command lines.
+/// The processes recording right now (ffmpeg, and the GStreamer reader on
+/// Wayland): their pids and command lines.
 fn captures() -> Vec<(u32, String)> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -407,7 +447,9 @@ fn captures() -> Vec<(u32, String)> {
             continue;
         };
         let line = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if line.starts_with("ffmpeg ") && line.contains("x11grab") {
+        if (line.starts_with("ffmpeg ") && line.contains("-segment_list"))
+            || (line.starts_with("gst-launch-1.0 ") && line.contains("client-name=replayrack"))
+        {
             found.push((pid, line));
         }
     }
@@ -674,18 +716,25 @@ fn hotkeys_mark_and_save() {
     rec.assert_no_errors();
 }
 
-/// A Wayland session is told it cannot record yet, without crashing.
+/// A Wayland session without the portals (no session bus here) is told what is
+/// missing, without crashing, and still answers.
 #[test]
 #[ignore = "needs its own X display; see the module docs"]
-fn wayland_session_is_reported() {
+fn wayland_session_without_portals_is_reported() {
     if !enabled() {
         return;
     }
+    let bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
     std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
     let mut rec = Rec::start(&[]);
     // The recorder thread reads the environment as it starts.
     let error = rec.wait_for(Duration::from_secs(5), |e| matches!(e, Event::Error(_)));
     std::env::remove_var("WAYLAND_DISPLAY");
+    match bus {
+        Some(b) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", b),
+        None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+    }
     let Some(Event::Error(text)) = error else {
         panic!("no error was reported");
     };
@@ -767,7 +816,11 @@ fn cpu_of_a_30_second_recording() {
     let mut rec = Rec::start_with(&[], |s| s.seconds = 60);
     rec.expect_recording();
     rec.idle(3.0);
-    let ffmpeg = captures().first().map(|c| c.0).expect("ffmpeg running");
+    let ffmpeg = captures()
+        .iter()
+        .find(|c| c.1.starts_with("ffmpeg "))
+        .map(|c| c.0)
+        .expect("ffmpeg running");
     let hz = 100.0;
     let (me0, ff0, t0) = (
         cpu_ticks(std::process::id()),
@@ -795,4 +848,194 @@ fn cpu_of_a_30_second_recording() {
     let clip = rec.save("cpu");
     assert!(clip.seconds() > 20.0, "{}", clip.summary());
     rec.assert_no_errors();
+}
+
+/// Wayland: the screen the portal granted is recorded as soon as the recorder
+/// is on, and saves cleanly. The test game fills the screen under Xwayland.
+#[test]
+#[ignore = "needs a Wayland session with the portal; see the module docs"]
+fn wayland_screen_is_recorded_and_saved() {
+    if !wayland_enabled() {
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start(&[]);
+    let state = rec.wait_for(Duration::from_secs(20), |e| {
+        matches!(e, Event::State(State::Recording { .. }))
+    });
+    assert_eq!(
+        state,
+        Some(Event::State(State::Recording {
+            game: "Desktop".into()
+        })),
+        "errors: {:?}",
+        rec.errors
+    );
+    rec.idle(3.0);
+    let running = captures();
+    assert!(
+        running.iter().any(|c| c.1.contains("pipewiresrc")),
+        "no PipeWire reader: {running:?}"
+    );
+    assert!(
+        running.iter().any(|c| c.1.contains("yuv4mpegpipe")),
+        "no pipe encoder: {running:?}"
+    );
+    rec.idle(10.0);
+    rec.save("wayland").assert_clean(1, 9.0, 12.0, 0);
+    // Without the GlobalShortcuts portal the hotkeys are explained, once; no
+    // other errors.
+    let (hotkeys, other): (Vec<_>, Vec<_>) = rec
+        .errors
+        .iter()
+        .partition(|e| e.contains("GlobalShortcuts") || e.contains("hotkey"));
+    assert!(other.is_empty(), "recorder errors: {other:?}");
+    assert!(hotkeys.len() <= 1, "{hotkeys:?}");
+}
+
+/// Wayland: a listed program that is running names the footage, and its
+/// replays go to its folder.
+#[test]
+#[ignore = "needs a Wayland session with the portal; see the module docs"]
+fn wayland_listed_game_names_the_footage() {
+    if !wayland_enabled() {
+        return;
+    }
+    let mut rec = Rec::start(&["test_game"]);
+    rec.wait_for(Duration::from_secs(20), |e| {
+        matches!(e, Event::State(State::Recording { .. }))
+    });
+    let _game = Game::start(2, false);
+    let named = rec.wait_for(
+        Duration::from_secs(10),
+        |e| matches!(e, Event::State(State::Recording { game }) if game == "test_game"),
+    );
+    assert!(
+        named.is_some(),
+        "the game was not noticed: {:?}",
+        rec.errors
+    );
+    rec.idle(8.0);
+    let path = rec.save_file("named");
+    assert!(
+        path.parent().is_some_and(|d| d.ends_with("test_game")),
+        "{}",
+        path.display()
+    );
+    let clip = Clip::read(&path);
+    rec.log(&clip.summary());
+    assert_eq!(clip.ids(), [2], "{}", clip.summary());
+    assert!(clip.seconds() > 3.0, "{}", clip.summary());
+}
+
+/// Wayland without the GlobalShortcuts portal: the hotkeys are reported as
+/// unavailable, and saving from the app still works.
+#[test]
+#[ignore = "needs a Wayland session with the portal; see the module docs"]
+fn wayland_hotkeys_need_the_portal() {
+    if !wayland_enabled() {
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start(&[]);
+    let said = rec.wait_for(
+        Duration::from_secs(10),
+        |e| matches!(e, Event::Error(t) if t.contains("GlobalShortcuts")),
+    );
+    if said.is_none() {
+        eprintln!("this desktop has the GlobalShortcuts portal; nothing to report");
+    }
+    rec.expect_recording();
+    // Slow machines take a while to start the pipeline.
+    rec.idle(8.0);
+    let clip = rec.save("nohotkey");
+    assert!(clip.seconds() > 2.0, "{}", clip.summary());
+}
+
+/// Wayland: the cost of recording, as `cpu_of_a_30_second_recording`, with the
+/// GStreamer reader counted too.
+#[test]
+#[ignore = "needs a Wayland session with the portal; see the module docs"]
+fn wayland_cpu_of_a_30_second_recording() {
+    if !wayland_enabled() {
+        return;
+    }
+    if !std::env::var_os("REPLAYRACK_E2E_CPU").is_some_and(|v| v == "1") {
+        eprintln!("skipped: set REPLAYRACK_E2E_CPU=1");
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start_with(&[], |s| s.seconds = 60);
+    rec.expect_recording();
+    rec.idle(3.0);
+    let running = captures();
+    let pid_of = |what: &str| {
+        running
+            .iter()
+            .find(|c| c.1.starts_with(what))
+            .map(|c| c.0)
+            .unwrap_or_else(|| panic!("{what} not running: {running:?}"))
+    };
+    let (ffmpeg, gst) = (pid_of("ffmpeg "), pid_of("gst-launch-1.0 "));
+    let hz = 100.0;
+    let t0 = Instant::now();
+    let (me0, ff0, gst0) = (
+        cpu_ticks(std::process::id()),
+        cpu_ticks(ffmpeg),
+        cpu_ticks(gst),
+    );
+    rec.idle(30.0);
+    let secs = t0.elapsed().as_secs_f64();
+    let pct = |now: u64, then: u64| (now - then) as f64 / hz / secs * 100.0;
+    println!(
+        "CPU over {secs:.0} s (percent of one core): recorder process {:.2} %, \
+         GStreamer reader {:.1} %, ffmpeg {:.1} %",
+        pct(cpu_ticks(std::process::id()), me0),
+        pct(cpu_ticks(gst), gst0),
+        pct(cpu_ticks(ffmpeg), ff0),
+    );
+    let clip = rec.save("wayland-cpu");
+    assert!(clip.seconds() > 20.0, "{}", clip.summary());
+}
+
+/// Wayland with PipeWire: the game's sound goes through the recording's own
+/// sink, and the microphone has its track. Needs a sound server.
+#[test]
+#[ignore = "needs a Wayland session with the portal and a sound server; see the module docs"]
+fn wayland_sound_tracks_through_pipewire() {
+    if !wayland_enabled() {
+        return;
+    }
+    if !std::env::var_os("REPLAYRACK_E2E_AUDIO").is_some_and(|v| v == "1") {
+        eprintln!("skipped: set REPLAYRACK_E2E_AUDIO=1 (needs a sound server)");
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start_with(&[], |s| {
+        s.game_audio = true;
+        s.microphone = true;
+        s.separate_microphone = true;
+    });
+    rec.expect_recording();
+    rec.idle(3.0);
+    let running = captures();
+    let ffmpeg = running
+        .iter()
+        .find(|c| c.1.starts_with("ffmpeg "))
+        .expect("ffmpeg running");
+    assert!(
+        ffmpeg.1.contains("-i replayrack-game.monitor"),
+        "the game's sound is not taken from the recording's sink: {}",
+        ffmpeg.1
+    );
+    rec.idle(5.0);
+    let path = rec.save_file("wayland-sound");
+    let tracks = probe(&path, "a", "stream_tags=handler_name");
+    assert_eq!(tracks, ["Game", "Microphone"]);
+    let (hotkeys, other): (Vec<_>, Vec<_>) = rec
+        .errors
+        .iter()
+        .partition(|e| e.contains("GlobalShortcuts"));
+    assert!(other.is_empty(), "recorder errors: {other:?}");
+    let _ = hotkeys;
 }

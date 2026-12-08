@@ -4,7 +4,7 @@ A lightweight library browser for game recordings. It indexes folders, groups cl
 
 ![ReplayRack: browsing, searching and trimming clips](docs/demo.gif)
 
-Windows is the primary platform; Linux is supported (the recorder on X11 sessions, see below).
+Windows is the primary platform; Linux is supported (see below for the recorder).
 
 ## Features
 
@@ -18,7 +18,7 @@ Windows is the primary platform; Linux is supported (the recorder on X11 session
 | Export for Discord | Re-encodes a clip to fit 10, 50 or 500 MB as `<name> (discord).mp4` next to it, lowering resolution and frame rate only when needed, and copies it to paste into a chat |
 | Stars | Star clips from the context menu; "Starred" in the toolbar shows only them. Stored next to the index cache; the files are not changed |
 | Hover preview | Optional scrubbing through frames while hovering |
-| Replay recorder | Keeps the last minutes of the game and saves them with a hotkey (see below). Windows; Linux on X11 |
+| Replay recorder | Keeps the last minutes of the game and saves them with a hotkey (see below). Windows and Linux |
 | Updates | The version button (top right) checks for a new release on request, then downloads it, verifies its checksum and restarts into it. Nothing is checked otherwise |
 
 Keys: arrows, Enter (edit), Ctrl+Enter (mpv), `/` (search), Del, F2 (rename), Ctrl+L (folder), Ctrl+C (copy the clip files). Shift+click selects a range, Ctrl+click adds or removes a clip, Ctrl+A selects all; Delete and copying then apply to all selected clips. In the editor: Space (play), Left/Right (1 s, Shift 5 s), `,`/`.` (frame), I/O (in/out), M (next bookmark, Shift+M previous), Enter (save), Esc (close).
@@ -38,17 +38,29 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 
 ### Linux
 
-The recorder works in X11 (Xorg) sessions. In a Wayland session it says so and records nothing; Wayland capture is planned.
+The recorder works in X11 (Xorg) and Wayland sessions.
 
-| | Linux (X11) |
-|---|---|
-| Games | As on Windows: the active window when it covers its monitor, or a program listed under `games` (`game.exe` works for Wine and Proton games) |
-| Capture | ffmpeg `x11grab`: the monitor for fullscreen games, the window otherwise. Encoded with NVENC or VA-API where available, libx264 otherwise |
-| Sound | The default output (everything that plays), not the game alone; the microphone from the default input, mixed or on its own track |
-| Hotkeys, bookmarks, saving | As on Windows |
-| Not yet | Wayland, the game's own sound, tray, autostart |
+| | Linux (X11) | Linux (Wayland) |
+|---|---|---|
+| Games | As on Windows: the active window when it covers its monitor, or a program listed under `games` (`game.exe` works for Wine and Proton games) | No foreground-window API: the granted screen is recorded while the recorder is on. Footage is named after the running game (a listed program, or one Steam launched), else "Desktop" |
+| Capture | ffmpeg `x11grab`: the monitor for fullscreen games, the window otherwise | ScreenCast portal: the monitor (or window) picked once and remembered; its PipeWire stream is read by GStreamer and piped into ffmpeg |
+| Encoding | NVENC or VA-API where available, libx264 otherwise | Same |
+| Sound | With PipeWire, the game's own streams (found by its process tree or program name), the desktop's sound until they appear; without PipeWire, the desktop's sound. Microphone from the default input, mixed or on its own track | Same |
+| Hotkeys | X key grabs | GlobalShortcuts portal (KDE Plasma, GNOME 48+); elsewhere the recorder says so, and saving works from the app and the tray |
+| Bookmarks, saving | As on Windows | As on Windows |
+| Needs | ffmpeg | ffmpeg, `gst-launch-1.0` with the PipeWire plugin (`gstreamer1.0-tools gstreamer1.0-pipewire` on Debian and Ubuntu), xdg-desktop-portal with the desktop's backend |
+| Not yet | Tray, autostart | Tray, autostart; zero-copy GPU encoding (frames pass through system memory) |
 
-Measured in a 4-core virtual machine without a GPU, recording a 1280x720 screen at 60 fps with libx264: ffmpeg used 33 % of one core and 190 MB; the recorder itself 0.1 % of one core.
+Measured in a 4-core virtual machine without a GPU, 60 fps, libx264 (percent of one core):
+
+| Session | Screen | Reader | ffmpeg | Recorder |
+|---|---|---|---|---|
+| X11 (`x11grab`) | 1280x720 | - | 32 % | 0.1 % |
+| Wayland (PipeWire, GStreamer reader) | 1280x720 | 12 % | 25 % | 0.1 % |
+| X11 (`x11grab`) | 1024x768 | - | 23 % | - |
+| Wayland (PipeWire, GStreamer reader) | 1024x768 | 11 % | 21 % | - |
+
+For comparison, an all-GStreamer pipeline (`pipewiresrc` to `x264enc`) took 25 % at 1024x768; the reader-plus-ffmpeg path costs about a third more and keeps one encoder command line, ring format and audio path for every platform.
 
 ### Cost
 
@@ -89,7 +101,7 @@ From the vendors' documentation.
 - `jwalk` for scanning, `notify` for watching, an index cache for instant start.
 - Thumbnails from the Explorer cache on Windows (ffmpeg for files Windows cannot decode) and ffmpeg on Linux, cached as WebP.
 - mpv over JSON IPC; the editor embeds mpv in a child window.
-- The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows; `x11grab` on Linux) into a ring of 1-second segments, with WASAPI process loopback for sound (PulseAudio or PipeWire on Linux).
+- The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows; `x11grab` on Linux X11, PipeWire through GStreamer on Wayland) into a ring of 1-second segments, with WASAPI process loopback for sound (PulseAudio or PipeWire on Linux).
 
 ## Performance targets
 
@@ -112,12 +124,12 @@ sort = "date_desc"
 hover_preview = true
 save_mode = "fast"   # or "precise"
 
-[recorder]           # Windows, Linux (X11)
+[recorder]           # Windows, Linux
 enabled = false
 seconds = 300
 fps = 60
 codec = "h264"       # or "hevc"
-game_audio = true    # Linux: the desktop's sound
+game_audio = true    # Linux without PipeWire: the desktop's sound
 microphone = false
 separate_microphone = false  # microphone on a second audio track
 full_volume = false  # ignore the volume mixer

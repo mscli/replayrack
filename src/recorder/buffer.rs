@@ -270,9 +270,12 @@ pub struct X11Capture {
     pub encoder: Encoder,
     /// Must have an encoder on `encoder` (see [`Codec::encoder_name`]).
     pub codec: Codec,
-    /// The default output's monitor (everything that plays): the game's own sound
-    /// cannot be told apart yet.
+    /// The game's sound: `game_device` is recorded when on.
     pub desktop_audio: bool,
+    /// The PulseAudio source with the game's sound: the default output's
+    /// monitor (everything that plays), or with PipeWire the monitor of a sink
+    /// fed with the game's streams alone (see the `pw` module).
+    pub game_device: String,
     /// The default input.
     pub microphone: bool,
     /// Both sounds on, the microphone on its own track.
@@ -295,23 +298,40 @@ pub enum X11Source {
     Window(u32),
 }
 
+/// What to capture on Linux (Wayland) and how. The screen comes from the
+/// ScreenCast portal's PipeWire stream, read by GStreamer (`pipewiresrc`, see
+/// [`pipewire_source_args`]) and piped into ffmpeg as yuv4mpeg frames; the sound
+/// as for [`X11Capture`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipeCapture {
+    pub fps: u32,
+    pub seconds: u32,
+    pub encoder: Encoder,
+    pub codec: Codec,
+    pub desktop_audio: bool,
+    pub game_device: String,
+    pub microphone: bool,
+    pub mic_track: bool,
+    pub dir: PathBuf,
+    pub origin_us: u64,
+}
+
 /// PulseAudio's names for the default output's monitor and the default input;
 /// PipeWire's PulseAudio server knows them too.
 pub const DEFAULT_MONITOR: &str = "@DEFAULT_MONITOR@";
 pub const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
+/// The names of ffmpeg's sound streams, by which the PipeWire graph tells them
+/// apart (`media.name`).
+pub const GAME_STREAM: &str = "replayrack-game";
+pub const MIC_STREAM: &str = "replayrack-mic";
 
 /// ffmpeg arguments that fill the ring in `c.dir` from an X11 screen.
 pub fn x11_capture_args(c: &X11Capture) -> Vec<OsString> {
-    let mut args = Vec::new();
-    push(
-        &mut args,
-        &["-hide_banner", "-nostdin", "-v", "error", "-y"],
-    );
-    push(&mut args, c.encoder.device_args());
+    let mut video = Vec::new();
     // The screen: frames stamped with the wall clock (x11grab's own clock is
     // the monotonic one, which the sound inputs do not share).
     push(
-        &mut args,
+        &mut video,
         &[
             "-use_wallclock_as_timestamps",
             "1",
@@ -325,27 +345,166 @@ pub fn x11_capture_args(c: &X11Capture) -> Vec<OsString> {
     );
     let input = match c.source {
         X11Source::Screen { x, y, w, h } => {
-            push(&mut args, &["-video_size", &format!("{w}x{h}")]);
+            push(&mut video, &["-video_size", &format!("{w}x{h}")]);
             format!("{}+{x},{y}", c.display)
         }
         X11Source::Window(id) => {
-            push(&mut args, &["-window_id", &id.to_string()]);
+            push(&mut video, &["-window_id", &id.to_string()]);
             c.display.clone()
         }
     };
-    push(&mut args, &["-thread_queue_size", "64", "-i", &input]);
+    push(&mut video, &["-thread_queue_size", "64", "-i", &input]);
+    let frames = match c.encoder {
+        Encoder::Vaapi => "format=nv12,hwupload",
+        _ => "format=nv12",
+    };
+    let sound = Sound {
+        desktop_audio: c.desktop_audio,
+        game_device: c.game_device.clone(),
+        microphone: c.microphone,
+        mic_track: c.mic_track,
+    };
+    linux_capture_args(
+        &video,
+        frames,
+        c.encoder,
+        c.codec,
+        c.fps,
+        c.seconds,
+        c.origin_us,
+        sound,
+    )
+}
+
+/// ffmpeg arguments that fill the ring in `c.dir` from yuv4mpeg frames on its
+/// standard input (the Wayland screen, see [`pipewire_source_args`]). The
+/// compositor sends a frame only when the screen changed, so the `fps` filter
+/// repeats the last one to keep the rate constant.
+pub fn pipe_capture_args(c: &PipeCapture) -> Vec<OsString> {
+    let mut video = Vec::new();
+    push(
+        &mut video,
+        &[
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            "yuv4mpegpipe",
+            "-thread_queue_size",
+            "64",
+            "-i",
+            "pipe:0",
+        ],
+    );
+    let frames = match c.encoder {
+        Encoder::Vaapi => format!("fps={},format=nv12,hwupload", c.fps),
+        _ => format!("fps={},format=yuv420p", c.fps),
+    };
+    let sound = Sound {
+        desktop_audio: c.desktop_audio,
+        game_device: c.game_device.clone(),
+        microphone: c.microphone,
+        mic_track: c.mic_track,
+    };
+    linux_capture_args(
+        &video,
+        &frames,
+        c.encoder,
+        c.codec,
+        c.fps,
+        c.seconds,
+        c.origin_us,
+        sound,
+    )
+}
+
+/// `gst-launch-1.0` arguments that write the PipeWire stream `node` as yuv4mpeg
+/// to standard output, for [`pipe_capture_args`]. `fd` is the portal's PipeWire
+/// connection, inherited by the child. The compositor sends frames on change
+/// only, at no fixed rate; `pipewiresrc` repeats the last one after a frame
+/// interval of silence, so a still screen keeps the encoder fed, and
+/// `videorate` stamps the stream with the recording rate (yuv4mpeg needs one;
+/// ffmpeg times the frames by the wall clock anyway).
+pub fn pipewire_source_args(fd: i32, node: u32, fps: u32) -> Vec<String> {
+    let keepalive = (1000 / fps.max(1)).max(1);
+    // One token per argument: gst-launch keeps each argument whole.
+    [
+        "-q",
+        "pipewiresrc",
+        &format!("fd={fd}"),
+        &format!("path={node}"),
+        &format!("keepalive-time={keepalive}"),
+        "client-name=replayrack",
+        "!",
+        "videorate",
+        "!",
+        &format!("video/x-raw,framerate={fps}/1"),
+        "!",
+        "videoconvert",
+        "!",
+        "video/x-raw,format=I420",
+        "!",
+        "y4menc",
+        "!",
+        "fdsink",
+        "fd=1",
+        "sync=false",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect()
+}
+
+/// Which sound inputs a Linux capture has.
+#[derive(Clone)]
+struct Sound {
+    desktop_audio: bool,
+    game_device: String,
+    microphone: bool,
+    mic_track: bool,
+}
+
+/// The ffmpeg command line shared by the Linux captures: `video` names the
+/// video input, `frames` its filter; then the sound inputs, the wall-clock
+/// alignment, the encoder and the segment ring.
+#[allow(clippy::too_many_arguments)]
+fn linux_capture_args(
+    video: &[OsString],
+    frames: &str,
+    encoder: Encoder,
+    codec: Codec,
+    fps: u32,
+    seconds: u32,
+    origin_us: u64,
+    sound: Sound,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    push(
+        &mut args,
+        &["-hide_banner", "-nostdin", "-v", "error", "-y"],
+    );
+    push(&mut args, encoder.device_args());
+    args.extend(video.iter().cloned());
     // The sound: PulseAudio stamps it with the wall clock less its latency.
     let rate = SAMPLE_RATE.to_string();
     let channels = CHANNELS.to_string();
     let mut inputs = 1;
-    for (on, device) in [
-        (c.desktop_audio, DEFAULT_MONITOR),
-        (c.microphone, DEFAULT_SOURCE),
+    for (on, device, name) in [
+        (sound.desktop_audio, sound.game_device.as_str(), GAME_STREAM),
+        (sound.microphone, DEFAULT_SOURCE, MIC_STREAM),
     ] {
         if on {
             push(
                 &mut args,
-                &["-f", "pulse", "-sample_rate", &rate, "-channels", &channels],
+                &[
+                    "-f",
+                    "pulse",
+                    "-stream_name",
+                    name,
+                    "-sample_rate",
+                    &rate,
+                    "-channels",
+                    &channels,
+                ],
             );
             push(&mut args, &["-thread_queue_size", "1024", "-i", device]);
             inputs += 1;
@@ -357,19 +516,11 @@ pub fn x11_capture_args(c: &X11Capture) -> Vec<OsString> {
         &[
             "-copyts",
             "-output_ts_offset",
-            &format!(
-                "-{}.{:06}",
-                c.origin_us / 1_000_000,
-                c.origin_us % 1_000_000
-            ),
+            &format!("-{}.{:06}", origin_us / 1_000_000, origin_us % 1_000_000),
         ],
     );
-    let frames = match c.encoder {
-        Encoder::Vaapi => "format=nv12,hwupload",
-        _ => "format=nv12",
-    };
     push(&mut args, &["-filter:v", frames, "-map", "0:v"]);
-    match (inputs, c.mic_track) {
+    match (inputs, sound.mic_track) {
         (1, _) => {}
         (2, _) | (_, true) => {
             for i in 1..inputs {
@@ -388,13 +539,13 @@ pub fn x11_capture_args(c: &X11Capture) -> Vec<OsString> {
             ],
         ),
     }
-    for a in encoder_args(c.encoder, c.codec, c.fps) {
+    for a in encoder_args(encoder, codec, fps) {
         args.push(a.into());
     }
     if inputs > 1 {
         push(&mut args, &["-c:a", "aac", "-b:a", "192k"]);
     }
-    segment_args(&mut args, c.seconds);
+    segment_args(&mut args, seconds);
     args
 }
 
@@ -808,6 +959,7 @@ mod tests {
             encoder: Encoder::X264,
             codec: Codec::H264,
             desktop_audio,
+            game_device: DEFAULT_MONITOR.into(),
             microphone,
             mic_track,
             dir: PathBuf::from("buf"),
@@ -822,8 +974,8 @@ mod tests {
             line.contains(
                 "-use_wallclock_as_timestamps 1 -f x11grab -framerate 60 -draw_mouse 0 \
                  -video_size 2560x1440 -thread_queue_size 64 -i :1+1920,0 \
-                 -f pulse -sample_rate 48000 -channels 2 -thread_queue_size 1024 \
-                 -i @DEFAULT_MONITOR@ -copyts -output_ts_offset -1700000000.250000 \
+                 -f pulse -stream_name replayrack-game -sample_rate 48000 -channels 2 \
+                 -thread_queue_size 1024 -i @DEFAULT_MONITOR@ -copyts -output_ts_offset -1700000000.250000 \
                  -filter:v format=nv12 -map 0:v -map 1:a -c:v libx264"
             ),
             "{line}"
@@ -841,6 +993,7 @@ mod tests {
         // Microphone only.
         let line = joined(&x11_capture_args(&x11(false, true, false)));
         assert!(line.contains("-i @DEFAULT_SOURCE@") && !line.contains("MONITOR"));
+        assert!(line.contains("-stream_name replayrack-mic"), "{line}");
         assert!(line.contains("-map 0:v -map 1:a -c:v"), "{line}");
 
         // Both, mixed, and both on their own tracks.
@@ -877,6 +1030,58 @@ mod tests {
                  -bf 0 -tag:v hvc1 -g 60"
             ),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn pipe_capture_command() {
+        let c = PipeCapture {
+            fps: 60,
+            seconds: 300,
+            encoder: Encoder::X264,
+            codec: Codec::H264,
+            desktop_audio: true,
+            game_device: "replayrack-game.monitor".into(),
+            microphone: true,
+            mic_track: true,
+            dir: PathBuf::from("buf"),
+            origin_us: 1_700_000_000_250_000,
+        };
+        let line = joined(&pipe_capture_args(&c));
+        assert!(
+            line.starts_with(
+                "-hide_banner -nostdin -v error -y -use_wallclock_as_timestamps 1 \
+                 -f yuv4mpegpipe -thread_queue_size 64 -i pipe:0 \
+                 -f pulse -stream_name replayrack-game -sample_rate 48000 -channels 2 \
+                 -thread_queue_size 1024 -i replayrack-game.monitor \
+                 -f pulse -stream_name replayrack-mic -sample_rate 48000 -channels 2 \
+                 -thread_queue_size 1024 -i @DEFAULT_SOURCE@ \
+                 -copyts -output_ts_offset -1700000000.250000 \
+                 -filter:v fps=60,format=yuv420p -map 0:v -map 1:a -map 2:a -c:v libx264"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("-c:a aac -b:a 192k -f segment"), "{line}");
+        assert!(line.contains("-segment_wrap 320") && line.ends_with("seg%03d.ts"));
+
+        let mut c = c;
+        c.encoder = Encoder::Vaapi;
+        c.desktop_audio = false;
+        c.microphone = false;
+        let line = joined(&pipe_capture_args(&c));
+        assert!(line.contains("-vaapi_device /dev/dri/renderD128 -use_wallclock"));
+        assert!(
+            line.contains("-filter:v fps=60,format=nv12,hwupload -map 0:v -c:v h264_vaapi"),
+            "{line}"
+        );
+        assert!(!line.contains("pulse"));
+
+        let gst = pipewire_source_args(5, 73, 60).join(" ");
+        assert_eq!(
+            gst,
+            "-q pipewiresrc fd=5 path=73 keepalive-time=16 client-name=replayrack \
+             ! videorate ! video/x-raw,framerate=60/1 \
+             ! videoconvert ! video/x-raw,format=I420 ! y4menc ! fdsink fd=1 sync=false"
         );
     }
 

@@ -105,6 +105,11 @@ const NOT_GAMES: &[&str] = &[
     "xterm",
 ];
 
+/// Whether a program is known to fill the screen without being a game.
+pub fn not_a_game(file: &str) -> bool {
+    NOT_GAMES.contains(&file)
+}
+
 /// The active window: what the window manager says (`_NET_ACTIVE_WINDOW`), or
 /// without one, the top-level window holding keyboard focus.
 pub fn active_window(conn: &RustConnection, root: Window, atoms: &Atoms) -> Option<Window> {
@@ -338,7 +343,7 @@ pub struct Exe {
 
 impl Exe {
     /// `Foo-Win64-Shipping.exe` → `Foo`.
-    fn stem(&self) -> String {
+    pub fn stem(&self) -> String {
         exe_stem(&self.file)
     }
 }
