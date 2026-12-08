@@ -710,6 +710,22 @@ impl App {
                         .changed();
                 }
             });
+            ui.weak("Codec");
+            ui.horizontal(|ui| {
+                use recorder::buffer::Codec;
+                for codec in [Codec::H264, Codec::Hevc] {
+                    changed |= ui
+                        .radio_value(&mut settings.codec, codec, codec.label())
+                        .on_hover_text(match codec {
+                            Codec::H264 => "Plays everywhere",
+                            Codec::Hevc => {
+                                "Smaller files on GPUs that support it; some apps, browsers \
+                                 and older devices cannot play it"
+                            }
+                        })
+                        .changed();
+                }
+            });
             ui.separator();
             changed |= ui
                 .checkbox(&mut settings.game_audio, "Game sound")

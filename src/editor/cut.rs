@@ -27,7 +27,7 @@ pub enum SaveMode {
 }
 
 /// A video encoder for precise cuts, in order of preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoder {
     Nvenc,
     Qsv,
@@ -284,6 +284,34 @@ pub fn best_encoder() -> Encoder {
             })
             .unwrap_or(Encoder::X264)
     })
+}
+
+/// Whether `encoder` can make `codec` here: a short test encode, once per pair.
+pub fn can_encode(codec: crate::recorder::buffer::Codec, encoder: Encoder) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static KNOWN: OnceLock<Mutex<HashMap<(crate::recorder::buffer::Codec, Encoder), bool>>> =
+        OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(&ok) = known
+        .lock()
+        .ok()
+        .and_then(|k| k.get(&(codec, encoder)).copied())
+        .as_ref()
+    {
+        return ok;
+    }
+    let ok = codec.encoder_name(encoder).is_some_and(|name| {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=black:s=256x144:r=30:d=0.2")
+            .args(["-c:v", name, "-pix_fmt", "yuv420p", "-f", "null", "-"]);
+        run_cancellable(&mut cmd, None).is_ok()
+    });
+    if let Ok(mut k) = known.lock() {
+        k.insert((codec, encoder), ok);
+    }
+    ok
 }
 
 /// A cut to save.

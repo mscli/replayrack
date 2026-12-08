@@ -30,7 +30,7 @@ Formats: mp4, mkv, webm, mov, avi.
 Turn it on from the replay button in the toolbar. It records the game in the foreground and saves the last minutes into `<library>/<game>/` with a hotkey (Alt+F10 by default; NVIDIA's overlay also uses it, so another key may be needed).
 
 - **Games.** A game is a window covering its monitor, or a program listed under `games`. Recording follows the game in the foreground and continues while another window is in front. Each game's footage is kept when switching, and a save joins it.
-- **Capture.** Fullscreen games are recorded from their monitor (DXGI Desktop Duplication), which leaves the game's own path to the display untouched, so there is no added input latency; recording pauses while the game is not in front. Games in a window use window capture. Nothing is loaded into the game. Encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264.
+- **Capture.** Fullscreen games are recorded from their monitor (DXGI Desktop Duplication), which leaves the game's own path to the display untouched, so there is no added input latency; recording pauses while the game is not in front. Games in a window use window capture. Nothing is loaded into the game. Encoded on the GPU (NVENC, AMF or Quick Sync; libx264 otherwise) as H.264, or HEVC where the GPU supports it.
 - **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in, or recorded on a second track that the editor can leave out.
 - **Bookmarks.** Alt+F8 marks the moment. Saved replays get a chapter at each mark; the editor shows them on its track and M jumps to the next one.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
@@ -62,8 +62,8 @@ From the vendors' documentation.
 | Other windows | Not recorded | Recorded | Not recorded |
 | Game sound | Game process only | All system sound | Game process |
 | Microphone | Mixed in, or a separate track | Separate track available | Separate track available |
-| Codecs | H.264 | H.264, HEVC, AV1 | H.264, HEVC, AV1 |
 | GPUs | NVIDIA, AMD, Intel, or CPU | NVIDIA | NVIDIA, AMD, Intel, or CPU |
+| Codecs | H.264, HEVC | H.264, HEVC, AV1 | H.264, HEVC, AV1 |
 | Frame rate | 30, 60 or 120 fps (up to 240 in the config) | Up to 120 fps | Configurable |
 | Replay length | 30 s to 20 min | Configurable | 15 s to 10 min, or custom |
 | Account | None | None | Required |
@@ -73,7 +73,7 @@ From the vendors' documentation.
 
 - Rust, egui and winit. Rendered on the CPU and presented with softbuffer, so no GPU driver is loaded; frames are drawn only on input or change.
 - `jwalk` for scanning, `notify` for watching, an index cache for instant start.
-- Thumbnails from the Explorer cache on Windows and ffmpeg on Linux, cached as WebP.
+- Thumbnails from the Explorer cache on Windows (ffmpeg for files Windows cannot decode) and ffmpeg on Linux, cached as WebP.
 - mpv over JSON IPC; the editor embeds mpv in a child window.
 - The recorder drives ffmpeg (`ddagrab`, or `gfxcapture` for windows) into a ring of 1-second segments, with WASAPI process loopback for sound.
 
@@ -102,6 +102,7 @@ save_mode = "fast"   # or "precise"
 enabled = false
 seconds = 300
 fps = 60
+codec = "h264"       # or "hevc"
 game_audio = true
 microphone = false
 separate_microphone = false  # microphone on a second audio track

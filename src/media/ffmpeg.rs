@@ -1,5 +1,7 @@
 //! ffmpeg / ffprobe implementations.
 
+#![cfg_attr(windows, allow(dead_code))]
+
 use crate::media::meta::{secs_to_ms, Lookup};
 use crate::media::process::run;
 use image::RgbImage;

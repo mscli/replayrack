@@ -58,7 +58,13 @@ fn wide(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+/// From the shell's media properties, or from ffprobe for files the shell cannot
+/// read.
 pub fn duration_ms(path: &Path) -> Option<u32> {
+    shell_duration_ms(path).or_else(|| super::ffmpeg::duration_ms(path))
+}
+
+fn shell_duration_ms(path: &Path) -> Option<u32> {
     let path = wide(path);
     unsafe {
         let store: IPropertyStore =
@@ -70,9 +76,15 @@ pub fn duration_ms(path: &Path) -> Option<u32> {
     }
 }
 
-/// Shell thumbnail fitted into `width` x `width`. Tries the Explorer cache
-/// first, then lets the shell extract one. Never returns a file-type icon.
-pub fn thumbnail(path: &Path, width: u32, _duration: Lookup) -> Option<RgbImage> {
+/// Shell thumbnail fitted into `width` x `width`, or a frame from ffmpeg for
+/// files the shell cannot decode (such as HEVC without Microsoft's extension).
+pub fn thumbnail(path: &Path, width: u32, duration: Lookup) -> Option<RgbImage> {
+    shell_thumbnail(path, width).or_else(|| super::ffmpeg::thumbnail(path, width, duration))
+}
+
+/// Tries the Explorer cache first, then lets the shell extract one. Never
+/// returns a file-type icon.
+fn shell_thumbnail(path: &Path, width: u32) -> Option<RgbImage> {
     let path = wide(path);
     let side = i32::try_from(width).ok()?;
     let size = SIZE { cx: side, cy: side };
@@ -218,5 +230,48 @@ mod tests {
             max_diff = max_diff.max((ours - theirs).abs());
         }
         println!("max duration diff: {max_diff} ms");
+    }
+}
+
+#[cfg(test)]
+mod real {
+    use super::*;
+
+    /// An HEVC clip gets a thumbnail and a duration whether or not the shell can
+    /// decode HEVC (it falls back to ffmpeg). `cargo test -- --ignored hevc_clip`
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn hevc_clip_has_thumbnail_and_duration() {
+        let _com = init_thread();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("hevc.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=30:d=4",
+            ])
+            .args(["-c:v", "libx265", "-tag:v", "hvc1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        println!(
+            "shell: thumbnail {}, duration {:?}",
+            shell_thumbnail(&clip, 320).is_some(),
+            shell_duration_ms(&clip)
+        );
+        // The fallback, as used where the shell cannot read HEVC.
+        let img = crate::media::ffmpeg::thumbnail(&clip, 320, Lookup::NotTried).expect("ffmpeg");
+        assert_eq!(img.width(), 320);
+        let ms = crate::media::ffmpeg::duration_ms(&clip).expect("ffprobe");
+        assert!((3900..=4100).contains(&ms), "{ms}");
+        let img = thumbnail(&clip, 320, Lookup::NotTried).expect("thumbnail");
+        assert_eq!(img.width(), 320);
+        let ms = duration_ms(&clip).expect("duration");
+        assert!((3900..=4100).contains(&ms), "{ms}");
     }
 }

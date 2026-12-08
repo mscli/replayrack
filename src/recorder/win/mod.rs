@@ -163,6 +163,7 @@ struct Ring {
     marks: Mutex<Vec<f64>>,
     /// The microphone is on its own audio track.
     mic_track: bool,
+    codec: buffer::Codec,
 }
 
 impl Ring {
@@ -242,6 +243,8 @@ struct Worker {
     saves: Vec<JoinHandle<()>>,
     hotkey: Option<Hotkey>,
     bookmark: Option<Hotkey>,
+    /// The chosen codec turned out unsupported, and the user was told.
+    codec_warned: bool,
     /// Kills ffmpeg if ReplayRack exits without stopping it.
     job: Option<HANDLE>,
     sessions: u32,
@@ -262,6 +265,7 @@ impl Worker {
             saves: Vec::new(),
             hotkey: None,
             bookmark: None,
+            codec_warned: false,
             job: kill_on_close_job(),
             sessions: 0,
         }
@@ -425,12 +429,16 @@ impl Worker {
             }
             self.register_bookmark();
         }
+        if old.codec != self.settings.codec {
+            self.codec_warned = false;
+        }
         let capture_changed = old.fps != self.settings.fps
             || old.seconds != self.settings.seconds
             || old.game_audio != self.settings.game_audio
             || old.microphone != self.settings.microphone
             || old.separate_microphone != self.settings.separate_microphone
-            || old.full_volume != self.settings.full_volume;
+            || old.full_volume != self.settings.full_volume
+            || old.codec != self.settings.codec;
         if capture_changed {
             // Footage in the old format cannot join the new.
             self.past.clear();
@@ -503,6 +511,8 @@ impl Worker {
             None => (buffer::Source::Window(game.hwnd as u64), game.size),
         };
         self.away = 0;
+        let encoder = cut::best_encoder();
+        let codec = self.codec_for(encoder);
         let ring = Arc::new(Ring {
             dir: dir.clone(),
             pid: game.pid,
@@ -515,13 +525,15 @@ impl Worker {
             origin_us,
             marks: Mutex::new(Vec::new()),
             mic_track,
+            codec,
         });
         let capture = Capture {
             origin_us,
             source,
             fps,
             seconds: self.settings.seconds.clamp(10, 3600),
-            encoder: cut::best_encoder(),
+            encoder,
+            codec,
             audio,
             mic_track,
             dir: dir.clone(),
@@ -595,6 +607,23 @@ impl Worker {
             stop,
             threads,
         });
+    }
+
+    /// The codec to record with `encoder`: the chosen one if the GPU can encode
+    /// it, H.264 otherwise (said once).
+    fn codec_for(&mut self, encoder: cut::Encoder) -> buffer::Codec {
+        let wanted = self.settings.codec;
+        if wanted == buffer::Codec::H264 || cut::can_encode(wanted, encoder) {
+            return wanted;
+        }
+        if !self.codec_warned {
+            self.codec_warned = true;
+            self.report.error(format!(
+                "This GPU cannot record {}; recording H.264",
+                wanted.label()
+            ));
+        }
+        buffer::Codec::H264
     }
 
     /// Stops the recording. With `keep`, its footage stays available to saves.
@@ -994,7 +1023,13 @@ impl SaveJob {
             && std::fs::write(self.cache.join(&meta), buffer::chapters(&placed, length)).is_ok())
         .then_some(meta.as_str());
         let status = Command::new("ffmpeg")
-            .args(buffer::join_args(&list, chapters, newest.mic_track, &tmp))
+            .args(buffer::join_args(
+                &list,
+                chapters,
+                newest.mic_track,
+                newest.codec,
+                &tmp,
+            ))
             .current_dir(&self.cache)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

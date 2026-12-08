@@ -6,13 +6,14 @@ pub mod preview;
 pub mod process;
 pub mod thumbs;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+/// ffmpeg and ffprobe: the Linux implementation, and the fallback on Windows
+/// for clips the shell cannot read (such as HEVC without Microsoft's extension).
+pub mod ffmpeg;
 #[cfg(windows)]
 pub mod win;
 
 #[cfg(target_os = "linux")]
-use linux as platform;
+use ffmpeg as platform;
 #[cfg(windows)]
 use win as platform;
 

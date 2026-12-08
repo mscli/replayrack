@@ -26,6 +26,9 @@ pub struct Settings {
     /// Length of a saved replay in seconds.
     pub seconds: u32,
     pub fps: u32,
+    /// Video codec. HEVC needs a GPU encoder that supports it; without one,
+    /// H.264 is recorded.
+    pub codec: buffer::Codec,
     /// Sound of the game's process (and its child processes) only.
     pub game_audio: bool,
     /// Records the game at its own loudness instead of its level in the Windows
@@ -55,6 +58,7 @@ impl Default for Settings {
             enabled: false,
             seconds: 300,
             fps: 60,
+            codec: buffer::Codec::H264,
             game_audio: true,
             full_volume: false,
             microphone: false,

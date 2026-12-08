@@ -64,6 +64,39 @@ pub fn select(list: &[Segment], seconds: u32) -> &[Segment] {
     &list[first..]
 }
 
+/// The video codec of recordings. (Not AV1: ffmpeg's MPEG-TS muxer, which the
+/// segment ring relies on, does not carry it.)
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+        }
+    }
+
+    /// ffmpeg's name for `encoder` making this codec; `None` if there is none
+    /// (no software encoder is fast enough for HEVC).
+    pub fn encoder_name(self, encoder: Encoder) -> Option<&'static str> {
+        Some(match (encoder, self) {
+            (_, Codec::H264) => encoder.name(),
+            (Encoder::Nvenc, Codec::Hevc) => "hevc_nvenc",
+            (Encoder::Amf, Codec::Hevc) => "hevc_amf",
+            (Encoder::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Encoder::X264, _) => return None,
+        })
+    }
+}
+
 /// What to capture and how.
 #[derive(Debug, Clone)]
 pub struct Capture {
@@ -72,6 +105,8 @@ pub struct Capture {
     /// Replay length.
     pub seconds: u32,
     pub encoder: Encoder,
+    /// Must have an encoder on `encoder` (see [`Codec::encoder_name`]).
+    pub codec: Codec,
     /// Whether raw audio (game and microphone, already mixed) arrives on stdin.
     pub audio: bool,
     /// The audio is game and microphone side by side (four channels), recorded
@@ -104,19 +139,24 @@ fn push(args: &mut Vec<OsString>, items: &[&str]) {
 
 /// Video encoder options for recording: about the quality of NVIDIA's "high"
 /// setting, capped so a busy scene cannot flood the disk. A keyframe starts every
-/// segment.
-fn encoder_args(encoder: Encoder, fps: u32) -> Vec<String> {
+/// segment. The quality numbers differ per codec, as their scales do.
+fn encoder_args(encoder: Encoder, codec: Codec, fps: u32) -> Vec<String> {
     let gop = (fps * SEGMENT_SECS).to_string();
-    let mut args: Vec<String> = match encoder {
+    let name = codec.encoder_name(encoder).unwrap_or("libx264");
+    let quality = match codec {
+        Codec::H264 => "23",
+        Codec::Hevc => "25",
+    };
+    let mut args: Vec<&str> = match encoder {
         Encoder::Nvenc => vec![
             "-c:v",
-            "h264_nvenc",
+            name,
             "-preset",
             "p4",
             "-rc",
             "vbr",
             "-cq",
-            "23",
+            quality,
             "-b:v",
             "0",
             "-maxrate",
@@ -128,23 +168,23 @@ fn encoder_args(encoder: Encoder, fps: u32) -> Vec<String> {
         ],
         Encoder::Amf => vec![
             "-c:v",
-            "h264_amf",
+            name,
             "-quality",
             "speed",
             "-rc",
             "qvbr",
             "-qvbr_quality_level",
-            "23",
+            quality,
             "-maxrate",
             "60M",
         ],
         Encoder::Qsv => vec![
             "-c:v",
-            "h264_qsv",
+            name,
             "-preset",
             "faster",
             "-global_quality",
-            "23",
+            quality,
             "-maxrate",
             "60M",
         ],
@@ -154,8 +194,12 @@ fn encoder_args(encoder: Encoder, fps: u32) -> Vec<String> {
         ],
     }
     .into_iter()
-    .map(String::from)
     .collect();
+    if codec == Codec::Hevc {
+        // The tag Apple players need; others accept either.
+        args.extend(["-tag:v", "hvc1"]);
+    }
+    let mut args: Vec<String> = args.into_iter().map(String::from).collect();
     args.extend(["-g".into(), gop.clone(), "-keyint_min".into(), gop]);
     args.push("-force_key_frames".into());
     args.push(format!("expr:gte(t,n_forced*{SEGMENT_SECS})"));
@@ -250,7 +294,7 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
     } else if c.audio {
         push(&mut args, &["-map", "0:a"]);
     }
-    for a in encoder_args(c.encoder, c.fps) {
+    for a in encoder_args(c.encoder, c.codec, c.fps) {
         args.push(a.into());
     }
     if c.audio {
@@ -358,8 +402,15 @@ pub fn chapters(marks: &[f64], length: f64) -> String {
 /// ffmpeg arguments that join the segments listed in `list` (an ffconcat file in
 /// the working directory, see [`concat_list`]) into an MP4 at `out`, with the
 /// chapters of the ffmetadata file `chapters` (see [`chapters`]) if given and
-/// the audio tracks named when the microphone has its own.
-pub fn join_args(list: &str, chapters: Option<&str>, mic_track: bool, out: &Path) -> Vec<OsString> {
+/// the audio tracks named when the microphone has its own; HEVC gets the tag
+/// Apple players need.
+pub fn join_args(
+    list: &str,
+    chapters: Option<&str>,
+    mic_track: bool,
+    codec: Codec,
+    out: &Path,
+) -> Vec<OsString> {
     let mut args = Vec::new();
     push(
         &mut args,
@@ -401,6 +452,9 @@ pub fn join_args(list: &str, chapters: Option<&str>, mic_track: bool, out: &Path
                 "handler_name=Microphone",
             ],
         );
+    }
+    if codec == Codec::Hevc {
+        push(&mut args, &["-tag:v", "hvc1"]);
     }
     push(&mut args, &["-f", "mp4"]);
     args.push(out.as_os_str().to_owned());
@@ -520,6 +574,7 @@ mod tests {
             fps: 60,
             seconds: 300,
             encoder,
+            codec: Codec::H264,
             audio,
             mic_track: false,
             dir: PathBuf::from("buf"),
@@ -580,20 +635,22 @@ mod tests {
 
     #[test]
     fn join_command() {
-        let line = joined(&join_args(
-            "join.ffconcat",
-            None,
-            false,
-            Path::new("out.part"),
-        ));
+        let join = |mic, codec| {
+            joined(&join_args(
+                "join.ffconcat",
+                None,
+                mic,
+                codec,
+                Path::new("out.part"),
+            ))
+        };
+        let line = join(false, Codec::H264);
         assert!(!line.contains("title=Microphone"));
-        let two = joined(&join_args(
-            "join.ffconcat",
-            None,
-            true,
-            Path::new("out.part"),
-        ));
+        assert!(!line.contains("hvc1"));
+        let two = join(true, Codec::H264);
         assert!(two.contains("-metadata:s:a:1 title=Microphone"), "{two}");
+        let hevc = join(false, Codec::Hevc);
+        assert!(hevc.contains("-tag:v hvc1 -f mp4"), "{hevc}");
         assert!(
             line.contains(
                 "-f concat -safe 0 -protocol_whitelist file,concat -i join.ffconcat -map 0 -c copy"
@@ -682,6 +739,7 @@ mod tests {
             "j.ffconcat",
             Some("m.txt"),
             false,
+            Codec::H264,
             Path::new("o"),
         ));
         assert!(
@@ -741,7 +799,13 @@ mod real {
         std::fs::write(dir.path().join("m.txt"), chapters(&marks, 3.0)).unwrap();
         let out = dir.path().join("out.mp4");
         let status = Command::new("ffmpeg")
-            .args(join_args("j.ffconcat", Some("m.txt"), false, &out))
+            .args(join_args(
+                "j.ffconcat",
+                Some("m.txt"),
+                false,
+                Codec::H264,
+                &out,
+            ))
             .current_dir(dir.path())
             .status()
             .unwrap();
@@ -799,7 +863,7 @@ mod real {
         .unwrap();
         let out = dir.path().join("out.mp4");
         let status = Command::new("ffmpeg")
-            .args(join_args("j.ffconcat", None, true, &out))
+            .args(join_args("j.ffconcat", None, true, Codec::H264, &out))
             .current_dir(dir.path())
             .status()
             .unwrap();
@@ -857,5 +921,89 @@ mod real {
             .unwrap();
         assert!(status.success());
         assert!(!crate::editor::cut::has_mic_track(&langs, &no));
+    }
+
+    /// Each codec on each GPU encoder this machine has: segments made with the
+    /// recording options, joined, read back. `cargo test -- --ignored codecs_record`
+    #[test]
+    #[ignore = "needs ffmpeg and a GPU encoder"]
+    fn codecs_record_and_join() {
+        for encoder in [Encoder::Nvenc, Encoder::Amf, Encoder::Qsv] {
+            for codec in [Codec::H264, Codec::Hevc] {
+                if !crate::editor::cut::can_encode(codec, encoder) {
+                    println!("{encoder:?} {codec:?}: not available");
+                    continue;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let ring = dir.path().join("ring");
+                std::fs::create_dir(&ring).unwrap();
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=1280x720:r=60:d=3",
+                ])
+                .args(["-pix_fmt", "nv12"])
+                .args(encoder_args(encoder, codec, 60))
+                .args([
+                    "-f",
+                    "segment",
+                    "-segment_time",
+                    "1",
+                    "-segment_format",
+                    "mpegts",
+                ])
+                .args(["-segment_list_type", "csv", "-segment_list"])
+                .arg(ring.join(LIST))
+                .arg(ring.join("seg%03d.ts"));
+                let out = cmd.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{encoder:?} {codec:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
+                std::fs::write(
+                    dir.path().join("j.ffconcat"),
+                    concat_list(&[("ring".into(), &segments)]),
+                )
+                .unwrap();
+                let mp4 = dir.path().join("out.mp4");
+                let status = Command::new("ffmpeg")
+                    .args(join_args("j.ffconcat", None, false, codec, &mp4))
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{encoder:?} {codec:?}: join failed");
+                let probe = Command::new("ffprobe")
+                    .args(["-v", "error", "-select_streams", "v:0"])
+                    .args([
+                        "-show_entries",
+                        "stream=codec_name,codec_tag_string:format=duration",
+                    ])
+                    .args(["-of", "default=noprint_wrappers=1"])
+                    .arg(&mp4)
+                    .output()
+                    .unwrap();
+                let info = String::from_utf8_lossy(&probe.stdout).replace('\r', "");
+                let size = std::fs::metadata(&mp4).unwrap().len();
+                println!(
+                    "{encoder:?} {codec:?}: {} bytes, {}",
+                    size,
+                    info.replace('\n', " ")
+                );
+                let want = match codec {
+                    Codec::H264 => "codec_name=h264",
+                    Codec::Hevc => "codec_name=hevc",
+                };
+                assert!(info.contains(want), "{info}");
+                if codec == Codec::Hevc {
+                    assert!(info.contains("codec_tag_string=hvc1"), "{info}");
+                }
+            }
+        }
     }
 }
