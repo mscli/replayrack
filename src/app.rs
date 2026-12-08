@@ -1056,6 +1056,25 @@ impl App {
         }
     }
 
+    /// The clips on screen, in order (for tests).
+    #[doc(hidden)]
+    pub fn shown(&self) -> Vec<PathBuf> {
+        crate::ui::screen_order(&self.view, &self.index, &self.collapsed)
+            .into_iter()
+            .filter_map(|id| self.path_of(id))
+            .collect()
+    }
+
+    /// The selected clips (for tests).
+    #[doc(hidden)]
+    pub fn selected(&self) -> Vec<PathBuf> {
+        self.state
+            .targets()
+            .into_iter()
+            .filter_map(|id| self.path_of(id))
+            .collect()
+    }
+
     pub fn take_notice(&mut self) -> Option<(String, String)> {
         self.notice.take()
     }

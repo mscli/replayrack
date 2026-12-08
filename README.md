@@ -89,7 +89,7 @@ From the vendors' documentation.
 
 ## Configuration
 
-`%APPDATA%\ReplayRack\config.toml` on Windows, `~/.config/replayrack/config.toml` on Linux.
+`%APPDATA%\ReplayRack\config.toml` on Windows, `~/.config/replayrack/config.toml` on Linux. With `REPLAYRACK_HOME` set, the configuration and cache live in that folder instead (portable use, tests).
 
 ```toml
 roots = ['D:\Videos\Clips']

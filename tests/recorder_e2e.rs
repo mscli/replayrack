@@ -31,7 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE,
@@ -143,9 +143,14 @@ struct Rec {
 
 impl Rec {
     fn start(games: &[&str]) -> Self {
+        Self::start_with(games, |_| {})
+    }
+
+    /// With settings changed by `change`.
+    fn start_with(games: &[&str], change: impl FnOnce(&mut Settings)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let settings = Settings {
+        let mut settings = Settings {
             enabled: true,
             seconds: SECONDS,
             fps: FPS,
@@ -156,6 +161,7 @@ impl Rec {
             games: games.iter().map(|g| g.to_string()).collect(),
             ..Settings::default()
         };
+        change(&mut settings);
         let recorder = Recorder::start(
             settings,
             Some(root.path().to_owned()),
@@ -212,6 +218,14 @@ impl Rec {
 
     /// Saves a replay and returns it, read back.
     fn save(&mut self, name: &str) -> Clip {
+        let path = self.save_file(name);
+        let clip = Clip::read(&path);
+        self.log(&format!("{name}: {}", clip.summary()));
+        clip
+    }
+
+    /// Saves a replay and returns its path.
+    fn save_file(&mut self, name: &str) -> PathBuf {
         self.log(&format!("save {name}"));
         self.recorder.as_ref().unwrap().save();
         let saved = self.wait_for(Duration::from_secs(20), |e| matches!(e, Event::Saved(_)));
@@ -227,9 +241,7 @@ impl Rec {
             let _ = std::fs::create_dir_all(&out);
             let _ = std::fs::copy(&path, out.join(format!("{name}.mp4")));
         }
-        let clip = Clip::read(&path);
-        self.log(&format!("{name}: {}", clip.summary()));
-        clip
+        path
     }
 
     fn assert_no_errors(&self) {
@@ -538,4 +550,92 @@ fn a_closed_game_can_still_be_saved() {
     rec.idle(2.0);
     rec.save("closed").assert_clean(1, 6.0, 9.0, 0);
     rec.assert_no_errors();
+}
+
+/// What ffprobe prints for `entries` of `path` (one value per line).
+fn probe(path: &Path, select: &str, entries: &str) -> Vec<String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            select,
+            "-show_entries",
+            entries,
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Presses `keys` together, as a player would a hotkey.
+fn press(keys: &[u16]) {
+    let input = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let mut events: Vec<INPUT> = keys.iter().map(|&k| input(k, false)).collect();
+    events.extend(keys.iter().rev().map(|&k| input(k, true)));
+    // SAFETY: plain input events, sized for the call.
+    unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// HEVC, the microphone on its own track and a bookmark, in one recording.
+#[test]
+#[ignore = "takes over the desktop; needs a microphone and an HEVC encoder"]
+fn hevc_microphone_track_and_bookmark() {
+    if !enabled() {
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start_with(&[], |s| {
+        s.codec = replayrack::recorder::buffer::Codec::Hevc;
+        s.game_audio = true;
+        s.microphone = true;
+        s.separate_microphone = true;
+        s.bookmark_hotkey = "Ctrl+Alt+Shift+F11".into();
+    });
+    rec.expect_recording();
+    rec.idle(4.0);
+    // Ctrl, Alt, Shift, F11.
+    press(&[0x11, 0x12, 0x10, 0x7A]);
+    let marked = rec.wait_for(Duration::from_secs(3), |e| matches!(e, Event::Marked));
+    assert!(marked.is_some(), "the bookmark hotkey did nothing");
+    rec.idle(4.0);
+    let path = rec.save_file("features");
+    let codec = probe(&path, "v:0", "stream=codec_name,codec_tag_string");
+    let tracks = probe(&path, "a", "stream_tags=handler_name");
+    let chapters = probe(&path, "v:0", "chapter=start_time:chapter_tags=title");
+    rec.log(&format!("{codec:?} {tracks:?} {chapters:?}"));
+    assert_eq!(codec, ["hevc,hvc1"]);
+    assert_eq!(tracks, ["Game", "Microphone"]);
+    let mark: f64 = chapters
+        .iter()
+        .find_map(|c| c.strip_suffix(",Bookmark 1")?.parse().ok())
+        .expect("a bookmark chapter");
+    // Pressed about 4 s in, of about 8 s recorded.
+    assert!((2.5..=6.5).contains(&mark), "bookmark at {mark} s");
+    let clip = Clip::read(&path);
+    rec.log(&clip.summary());
+    assert_eq!(clip.ids(), [1]);
+    // Mostly fresh frames (the microphone split once starved the video).
+    let steps = clip.steps();
+    let repeated = steps.iter().filter(|&&s| s == 0).count();
+    assert!(repeated * 2 < steps.len(), "{}", clip.summary());
 }

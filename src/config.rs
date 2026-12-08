@@ -101,14 +101,28 @@ fn app_dir_name() -> &'static str {
     }
 }
 
+/// A folder that replaces the usual locations of the configuration and cache
+/// (`config.toml` and `cache` in it): for tests, or a portable setup.
+fn home() -> Option<PathBuf> {
+    std::env::var_os("REPLAYRACK_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 /// `%APPDATA%\ReplayRack\config.toml` or `~/.config/replayrack/config.toml`.
 pub fn config_path() -> PathBuf {
-    base().config_dir().join(app_dir_name()).join("config.toml")
+    match home() {
+        Some(h) => h.join("config.toml"),
+        None => base().config_dir().join(app_dir_name()).join("config.toml"),
+    }
 }
 
 /// `%LOCALAPPDATA%\ReplayRack` or `~/.cache/replayrack`: index cache and thumbnails.
 pub fn cache_dir() -> PathBuf {
-    base().cache_dir().join(app_dir_name())
+    match home() {
+        Some(h) => h.join("cache"),
+        None => base().cache_dir().join(app_dir_name()),
+    }
 }
 
 #[cfg(test)]
