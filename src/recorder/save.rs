@@ -35,6 +35,9 @@ pub struct Ring {
     /// The microphone is on its own audio track.
     pub mic_track: bool,
     pub codec: buffer::Codec,
+    /// How far ahead of the frames the audio is stamped (see
+    /// [`buffer::AUDIO_LEAD_US`]), in microseconds.
+    pub audio_lead_us: u64,
 }
 
 impl Ring {
@@ -176,6 +179,7 @@ impl SaveJob {
             chapters,
             newest.mic_track,
             newest.codec,
+            newest.audio_lead_us,
             &tmp,
         ))
         .current_dir(&self.cache)

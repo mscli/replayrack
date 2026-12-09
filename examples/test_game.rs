@@ -1,7 +1,7 @@
 //! A stand-in game for the recorder's end-to-end tests (`tests/recorder_e2e.rs`).
 //!
 //! ```text
-//! test_game [--id N] [--windowed]
+//! test_game [--id N] [--windowed] [--load N] [--beep]
 //! ```
 //!
 //! Fills the primary monitor with a borderless window (or opens a 960x600 window
@@ -40,6 +40,7 @@ fn main() {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, LoadCursorW,
@@ -73,11 +74,14 @@ fn main() {
     }
 
     let mut args = std::env::args().skip(1);
-    let (mut id, mut windowed) = (1, false);
+    let (mut id, mut windowed, mut load, mut beep) = (1, false, 0u32, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--id" => id = args.next().and_then(|v| v.parse().ok()).expect("--id N"),
             "--windowed" => windowed = true,
+            // Extra full-screen clears per frame, to load the GPU as a game does.
+            "--load" => load = args.next().and_then(|v| v.parse().ok()).expect("--load N"),
+            "--beep" => beep = true,
             other => panic!("unknown argument {other}"),
         }
     }
@@ -180,6 +184,31 @@ fn main() {
         let target = target.unwrap();
 
         let start = Instant::now();
+        // A quiet 50 ms tone, as a WAV file in memory, played as each second of
+        // the clock starts (`--beep`), for the recording's sound to be timed.
+        let wav: Vec<u8> = {
+            let samples: Vec<u8> = (0..2400)
+                .map(|i| (i as f32 * 1000.0 * std::f32::consts::TAU / 48000.0).sin() * 2000.0)
+                .flat_map(|s| (s as i16).to_le_bytes())
+                .collect();
+            let len = samples.len() as u32;
+            [
+                &b"RIFF"[..],
+                &(36 + len).to_le_bytes(),
+                b"WAVEfmt ",
+                &16u32.to_le_bytes(),
+                &1u16.to_le_bytes(), // PCM
+                &1u16.to_le_bytes(), // mono
+                &48000u32.to_le_bytes(),
+                &96000u32.to_le_bytes(),
+                &2u16.to_le_bytes(),
+                &16u16.to_le_bytes(),
+                b"data",
+                &len.to_le_bytes(),
+                &samples,
+            ]
+            .concat()
+        };
         let mut drawn = u32::MAX;
         loop {
             let mut msg = MSG::default();
@@ -192,7 +221,17 @@ fn main() {
             }
             let tick = (start.elapsed().as_micros() * u128::from(TICKS) / 1_000_000) as u32;
             if tick != drawn {
+                if beep && drawn != u32::MAX && tick / TICKS != drawn / TICKS {
+                    let _ = PlaySoundW(
+                        windows::core::PCWSTR(wav.as_ptr().cast()),
+                        None,
+                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                    );
+                }
                 drawn = tick;
+                for _ in 0..load {
+                    context.ClearRenderTargetView(&target, &[0.5, 0.5, 0.5, 1.0]);
+                }
                 context.ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]);
                 let white: Vec<RECT> = encode(tick, id)
                     .into_iter()

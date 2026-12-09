@@ -66,6 +66,11 @@ struct Game {
 
 impl Game {
     fn start(id: u32, windowed: bool) -> Self {
+        Self::start_with(id, windowed, &[])
+    }
+
+    /// With more of the test game's options (see `examples/test_game.rs`).
+    fn start_with(id: u32, windowed: bool, extra: &[&str]) -> Self {
         // Cargo builds examples with the tests, into `<target>/<profile>/examples`
         // above this test's executable.
         let this = std::env::current_exe().unwrap();
@@ -79,6 +84,7 @@ impl Game {
         if windowed {
             cmd.arg("--windowed");
         }
+        cmd.args(extra);
         let mut child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
@@ -469,6 +475,79 @@ fn fullscreen_game_is_recorded_from_its_monitor() {
     rec.idle(10.0);
     rec.save("fullscreen").assert_clean(1, 9.0, 12.0, 0);
     rec.assert_no_errors();
+}
+
+/// With the game's sound recorded too, no frames are lost, and the sound plays
+/// with its frames: the test game beeps as each second of its clock starts.
+#[test]
+#[ignore = "takes over the desktop; see the module docs"]
+fn game_sound_costs_no_frames_and_stays_in_sync() {
+    if !enabled() {
+        return;
+    }
+    let _game = Game::start_with(1, false, &["--beep"]);
+    let mut rec = Rec::start_with(&[], |s| s.game_audio = true);
+    rec.expect_recording();
+    rec.idle(13.0);
+    let path = rec.save_file("sound");
+    let clip = Clip::read(&path);
+    println!("{}", clip.summary());
+    clip.assert_clean(1, 9.0, 12.0, 0);
+    // Playing a sound takes Windows a few tens of milliseconds.
+    let offsets = beep_offsets(&path, &clip);
+    assert!(offsets.len() >= 7, "beeps found: {offsets:?}");
+    assert!(
+        offsets.iter().all(|o| (0.0..0.08).contains(o)),
+        "beep minus frame, seconds: {offsets:?}"
+    );
+    rec.assert_no_errors();
+}
+
+/// Seconds from each frame that starts a second of the game's clock to the beep
+/// played with it, for the beeps in the middle of `path` (decoded as `clip`).
+fn beep_offsets(path: &Path, clip: &Clip) -> Vec<f64> {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "info", "-i"])
+        .arg(path)
+        .args([
+            "-vn",
+            "-af",
+            "silencedetect=n=-40dB:d=0.3",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg");
+    let log = String::from_utf8_lossy(&out.stderr);
+    let beeps = log
+        .split("silence_end:")
+        .skip(1)
+        .filter_map(|t| t.split_whitespace().next()?.parse::<f64>().ok());
+    let video_start: f64 = probe(path, "v:0", "stream=start_time")
+        .first()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0.0);
+    let mut seconds = Vec::new();
+    let mut previous: Option<u32> = None;
+    for (i, frame) in clip.frames.iter().enumerate() {
+        if let Some((tick, _)) = frame {
+            if previous.is_some_and(|p| p / TICKS != tick / TICKS) {
+                seconds.push(video_start + i as f64 / f64::from(FPS));
+            }
+            previous = Some(*tick);
+        }
+    }
+    let end = clip.seconds() - 0.5;
+    beeps
+        .filter(|&b| (0.5..end).contains(&b))
+        .filter_map(|b| {
+            seconds
+                .iter()
+                .map(|s| b - s)
+                .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        })
+        .collect()
 }
 
 #[test]

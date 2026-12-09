@@ -434,6 +434,8 @@ impl Worker {
             marks: Mutex::new(Vec::new()),
             mic_track,
             codec,
+            // The audio is an ffmpeg input of its own, stamped as it arrives.
+            audio_lead_us: 0,
         });
         let game_device = if desktop_audio {
             self.audio.game_device()

@@ -481,6 +481,7 @@ impl Worker {
             marks: Mutex::new(Vec::new()),
             mic_track,
             codec,
+            audio_lead_us: if audio { buffer::AUDIO_LEAD_US } else { 0 },
         });
         let capture = Capture {
             origin_us,
@@ -546,7 +547,9 @@ impl Worker {
                 sources,
                 mic_track,
                 stop.clone(),
-                origin_ticks,
+                // Stream position zero earlier on the clock stamps every sample
+                // later in the stream.
+                origin_ticks.saturating_sub(buffer::AUDIO_LEAD_US * mix::TICKS / 1_000_000),
             ));
         }
         self.report.send(Event::State(State::Recording {

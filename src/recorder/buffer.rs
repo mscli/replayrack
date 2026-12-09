@@ -18,6 +18,15 @@ pub const LIST: &str = "segments.csv";
 /// Sample format of the audio fed to ffmpeg through pipes.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
+/// How far ahead of its frames the audio fed through a pipe is stamped in the
+/// ring, in microseconds; saves shift it back (see [`join_args`]).
+///
+/// The audio reaches ffmpeg about 0.1 s after the frames of the same moment
+/// (the mixer waits for late packets, then encoding). ffmpeg pauses any input
+/// that gets 0.1 s ahead of the stream furthest behind, and paused, the screen
+/// capture misses frames: about half of them at 120 fps. Stamped ahead, the
+/// audio is never the stream behind.
+pub const AUDIO_LEAD_US: u64 = 300_000;
 
 /// Number of segment files in the ring for a replay of `seconds`.
 pub fn wrap(seconds: u32) -> u32 {
@@ -714,12 +723,14 @@ pub fn chapters(marks: &[f64], length: f64) -> String {
 /// the working directory, see [`concat_list`]) into an MP4 at `out`, with the
 /// chapters of the ffmetadata file `chapters` (see [`chapters`]) if given and
 /// the audio tracks named when the microphone has its own; HEVC gets the tag
-/// Apple players need.
+/// Apple players need. Audio stamped `audio_lead_us` ahead in the segments (see
+/// [`AUDIO_LEAD_US`]) is moved back in line with the frames.
 pub fn join_args(
     list: &str,
     chapters: Option<&str>,
     mic_track: bool,
     codec: Codec,
+    audio_lead_us: u64,
     out: &Path,
 ) -> Vec<OsString> {
     let mut args = Vec::new();
@@ -749,6 +760,10 @@ pub fn join_args(
         &mut args,
         &["-map", "0", "-c", "copy", "-movflags", "+faststart"],
     );
+    if audio_lead_us > 0 {
+        let lead = audio_lead_us as f64 / 1e6;
+        push(&mut args, &["-bsf:a", &format!("setts=ts=TS-{lead}/TB")]);
+    }
     if mic_track {
         push(
             &mut args,
@@ -1093,6 +1108,7 @@ mod tests {
                 None,
                 mic,
                 codec,
+                0,
                 Path::new("out.part"),
             ))
         };
@@ -1110,6 +1126,16 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("-f mp4 out.part"));
+        assert!(!line.contains("setts"), "{line}");
+        let led = joined(&join_args(
+            "join.ffconcat",
+            None,
+            false,
+            Codec::H264,
+            AUDIO_LEAD_US,
+            Path::new("out.part"),
+        ));
+        assert!(led.contains("-bsf:a setts=ts=TS-0.3/TB"), "{led}");
     }
 
     #[test]
@@ -1192,6 +1218,7 @@ mod tests {
             Some("m.txt"),
             false,
             Codec::H264,
+            0,
             Path::new("o"),
         ));
         assert!(
@@ -1256,6 +1283,7 @@ mod real {
                 Some("m.txt"),
                 false,
                 Codec::H264,
+                0,
                 &out,
             ))
             .current_dir(dir.path())
@@ -1279,6 +1307,89 @@ mod real {
             .filter_map(|l| l.trim().parse().ok())
             .collect();
         assert_eq!(starts, [0.0, 0.5, 2.25]);
+    }
+    /// Audio stamped ahead in the ring plays in time with its frames once saved:
+    /// a flash at 2 s and a beep recorded for the same moment.
+    /// `cargo test -- --ignored audio_lead_is_undone_by_the_join`
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn audio_lead_is_undone_by_the_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = dir.path().join("ring");
+        std::fs::create_dir(&ring).unwrap();
+        let lead = AUDIO_LEAD_US as f64 / 1e6;
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=black:s=320x240:r=60:d=5,drawbox=c=white:t=fill:enable='between(t,2,2.2)'")
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc='if(between(t,{a},{b}),sin(1000*2*PI*t),0)':s=48000:d=5",
+                a = 2.0 + lead,
+                b = 2.2 + lead
+            ))
+            .args(["-c:v", "libx264", "-g", "60", "-c:a", "aac"])
+            .args([
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_format",
+                "mpegts",
+            ])
+            .args([
+                "-segment_list_type",
+                "csv",
+                "-reset_timestamps",
+                "0",
+                "-segment_list",
+            ])
+            .arg(ring.join(LIST))
+            .arg(ring.join("seg%03d.ts"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
+        std::fs::write(
+            dir.path().join("j.ffconcat"),
+            concat_list(&[("ring".into(), &segments)]),
+        )
+        .unwrap();
+        let out = dir.path().join("out.mp4");
+        let status = Command::new("ffmpeg")
+            .args(join_args(
+                "j.ffconcat",
+                None,
+                false,
+                Codec::H264,
+                AUDIO_LEAD_US,
+                &out,
+            ))
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // When the picture stops being black and the sound stops being silent.
+        let detect = |filter: &str, key: &str| -> f64 {
+            let log = Command::new("ffmpeg")
+                .args(["-v", "info", "-i"])
+                .arg(&out)
+                .args(filter.split(' '))
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&log.stderr).into_owned();
+            log.split(key)
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_else(|| panic!("no {key} in {log}"))
+        };
+        let flash = detect("-an -vf blackdetect=d=0.5:pix_th=0.1", "black_end:");
+        let beep = detect("-vn -af silencedetect=d=0.5", "silence_end:");
+        assert!(
+            (flash - beep).abs() < 0.03,
+            "flash {flash} s, beep {beep} s"
+        );
     }
 
     /// Four channels (game left, microphone right) through the split and the
@@ -1315,7 +1426,7 @@ mod real {
         .unwrap();
         let out = dir.path().join("out.mp4");
         let status = Command::new("ffmpeg")
-            .args(join_args("j.ffconcat", None, true, Codec::H264, &out))
+            .args(join_args("j.ffconcat", None, true, Codec::H264, 0, &out))
             .current_dir(dir.path())
             .status()
             .unwrap();
@@ -1425,7 +1536,7 @@ mod real {
                 .unwrap();
                 let mp4 = dir.path().join("out.mp4");
                 let status = Command::new("ffmpeg")
-                    .args(join_args("j.ffconcat", None, false, codec, &mp4))
+                    .args(join_args("j.ffconcat", None, false, codec, 0, &mp4))
                     .current_dir(dir.path())
                     .status()
                     .unwrap();
