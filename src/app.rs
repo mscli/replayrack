@@ -23,6 +23,23 @@ use std::time::{Duration, Instant};
 
 type Task = Box<dyn FnOnce() + Send>;
 
+/// Moves `paths` to the trash, trying again for a few seconds while another
+/// program has one open (such as the hover preview still being made from it).
+fn trash_retrying(paths: &[PathBuf]) -> Result<(), trash::Error> {
+    let mut tries = 0;
+    loop {
+        // A failed attempt may have moved some already.
+        let left: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+        match trash::delete_all(left) {
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            done => return done,
+        }
+    }
+}
+
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 const SORTS: &[(SortKey, &str)] = &[
@@ -446,18 +463,16 @@ impl App {
                 let status = self.status_tx.clone();
                 let events = self.events_tx.clone();
                 // One operation, so the Recycle Bin restores them together.
-                let _ = self
-                    .io
-                    .send(Box::new(move || match trash::delete_all(&paths) {
-                        Ok(()) => {
-                            for path in paths {
-                                let _ = events.send(LibEvent::Remove(path));
-                            }
+                let _ = self.io.send(Box::new(move || match trash_retrying(&paths) {
+                    Ok(()) => {
+                        for path in paths {
+                            let _ = events.send(LibEvent::Remove(path));
                         }
-                        Err(e) => {
-                            let _ = status.send(format!("Could not move to trash: {e}"));
-                        }
-                    }));
+                    }
+                    Err(e) => {
+                        let _ = status.send(format!("Could not move to trash: {e}"));
+                    }
+                }));
             }
             UiAction::ToggleGroup(name) => {
                 if !self.collapsed.remove(&name) {
@@ -1328,6 +1343,31 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moves a file to the real Recycle Bin.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn trash_waits_for_a_file_held_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        // Held as ffmpeg holds its input: others may read, not delete.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&clip)
+            .unwrap();
+        assert!(trash::delete(&clip).is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        trash_retrying(std::slice::from_ref(&clip)).unwrap();
+        assert!(!clip.exists());
+        release.join().unwrap();
+    }
 
     #[test]
     fn roots_are_split_trimmed_and_deduplicated() {
