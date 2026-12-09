@@ -152,6 +152,10 @@ fn alive(ring: &Ring) -> bool {
 /// Capture attempts of a game before giving up on it until another is played.
 const RETRIES: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long monitor capture waits to try again after failing before its first
+/// frame: the screen may have been changing hands (a fullscreen game coming back
+/// to the front).
+const SETTLE: Duration = Duration::from_secs(2);
 /// A capture that ran this long counts as working.
 const STABLE: Duration = Duration::from_secs(60);
 /// Health ticks (seconds) a fullscreen game must stay out of front before its
@@ -661,10 +665,13 @@ impl Worker {
                         Some(f) if f.hwnd == hwnd && lasted < STABLE => f.count + 1,
                         _ => 1,
                     };
-                    // Monitor capture failing again without a single frame: the
-                    // game is in exclusive fullscreen, which Desktop Duplication
-                    // cannot read. (A mode change after recording is passing.)
-                    let fallback = monitor && !produced && count >= 2;
+                    // Monitor capture failing without a single frame: once, the
+                    // screen may have been changing hands, so it tries again
+                    // quietly when that has settled. Twice, the game is in
+                    // exclusive fullscreen, which Desktop Duplication cannot
+                    // read. (A mode change after recording is passing.)
+                    let blank = monitor && !produced;
+                    let fallback = blank && count >= 2;
                     if fallback {
                         self.window_only.insert(hwnd);
                     }
@@ -672,12 +679,12 @@ impl Worker {
                     self.failed = Some(Failure {
                         hwnd,
                         count,
-                        // The first retry is at once: most failures pass.
+                        // The first retry is soon: most failures pass.
                         retry: Instant::now()
-                            + if count <= 1 {
-                                Duration::ZERO
-                            } else {
-                                RETRY_AFTER
+                            + match count {
+                                1 if blank => SETTLE,
+                                0 | 1 => Duration::ZERO,
+                                _ => RETRY_AFTER,
                             },
                     });
                     let detail = log
@@ -685,7 +692,7 @@ impl Worker {
                         .rev()
                         .find(|l| !l.trim().is_empty())
                         .unwrap_or("");
-                    if count == 1 {
+                    if count == 1 && !blank {
                         self.report
                             .error(format!("Recording stopped, trying again. {detail}").trim_end());
                     } else if count == RETRIES {
