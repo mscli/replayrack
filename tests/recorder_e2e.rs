@@ -503,6 +503,39 @@ fn game_sound_costs_no_frames_and_stays_in_sync() {
     rec.assert_no_errors();
 }
 
+/// Saving a replay leaves the capture running: the next replay spans the first
+/// save without a pause.
+#[test]
+#[ignore = "takes over the desktop; see the module docs"]
+fn saving_keeps_the_capture_running() {
+    if !enabled() {
+        return;
+    }
+    let _game = Game::start_with(1, false, &["--beep"]);
+    let mut rec = Rec::start_with(&[], |s| s.game_audio = true);
+    rec.expect_recording();
+    rec.idle(6.0);
+    let before = ffmpeg_pids();
+    rec.save("first");
+    rec.idle(6.0);
+    assert_eq!(ffmpeg_pids(), before, "the capture restarted");
+    rec.save("second").assert_clean(1, 9.0, 12.0, 0);
+    rec.assert_no_errors();
+}
+
+/// Process ids of the running ffmpeg captures.
+fn ffmpeg_pids() -> String {
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_Process -Filter \"name='ffmpeg.exe'\" | ? CommandLine -match 'ddagrab|gfxcapture').ProcessId",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
 /// Seconds from each frame that starts a second of the game's clock to the beep
 /// played with it, for the beeps in the middle of `path` (decoded as `clip`).
 fn beep_offsets(path: &Path, clip: &Clip) -> Vec<f64> {
