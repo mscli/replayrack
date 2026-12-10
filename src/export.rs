@@ -228,12 +228,14 @@ pub fn args(
 }
 
 /// A clip, or part of it, to export.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     pub src: PathBuf,
     /// `None` for the whole clip.
     pub range: Option<(f64, f64)>,
     pub limit: u64,
+    /// Leaves out the recorder's microphone track instead of mixing it in.
+    pub drop_mic: bool,
 }
 
 /// Starts exporting `job` on a new thread; `ctx` is woken when done.
@@ -259,7 +261,7 @@ fn run(
         ..info
     };
     let mut plan = plan(&src, job.limit)?;
-    let mic = cut::has_mic_track(&job.src, cancel);
+    let mic = !job.drop_mic && cut::has_mic_track(&job.src, cancel);
     // Numbered: two exports of one clip at once must not share a file.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -508,6 +510,7 @@ mod real {
             src: src.clone(),
             range: None,
             limit: 10_000_000,
+            drop_mic: false,
         };
         let saving = start(job, egui::Context::default());
         let result = loop {
@@ -548,6 +551,7 @@ mod real {
             src: src.to_owned(),
             range,
             limit,
+            drop_mic: false,
         };
         let saving = start(job, egui::Context::default());
         loop {
@@ -672,10 +676,10 @@ mod real {
                 .count(),
             1
         );
-        let level = |f: u32| -> f64 {
+        let level = |out: &Path, f: u32| -> f64 {
             let o = Command::new("ffmpeg")
                 .args(["-v", "info", "-i"])
-                .arg(&out)
+                .arg(out)
                 .args([
                     "-af",
                     &format!("bandpass=f={f}:w=50,volumedetect"),
@@ -691,9 +695,29 @@ mod real {
                 .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
                 .unwrap_or(-91.0)
         };
-        let (game, mic) = (level(440), level(880));
+        let (game, mic) = (level(&out, 440), level(&out, 880));
         println!("game {game} dB, microphone {mic} dB");
         assert!(game > -40.0 && mic > -40.0);
+
+        // "Mic off" in the editor: the game only.
+        let job = ExportJob {
+            src: src.clone(),
+            range: Some((0.5, 2.5)),
+            limit: 10_000_000,
+            drop_mic: true,
+        };
+        let saving = start(job, egui::Context::default());
+        let out = loop {
+            if let Some(r) = saving.poll() {
+                break r.unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let (game, mic) = (level(&out, 440), level(&out, 880));
+        println!("without the microphone: game {game} dB, microphone {mic} dB");
+        assert!(game > -40.0 && mic < -60.0);
+        let info = probe(&out, &AtomicBool::new(false)).unwrap();
+        assert!((info.seconds - 2.0).abs() < 0.3, "{info:?}");
     }
 
     /// A clip another program has locked, and a folder that cannot be written
@@ -737,6 +761,7 @@ mod real {
                     src: src.clone(),
                     range: None,
                     limit,
+                    drop_mic: false,
                 };
                 start(job, egui::Context::default())
             })
