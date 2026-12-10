@@ -5,6 +5,7 @@
 
 mod audio;
 mod game;
+pub(super) mod pipes;
 
 use super::buffer::{self, Capture, CHANNELS, SAMPLE_RATE};
 use super::mix::{self, Mixer, Shared};
@@ -182,6 +183,8 @@ struct Session {
     ring: Arc<Ring>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Keeps the segments in memory, with [`Settings::memory_buffer`].
+    pipes: Option<pipes::Server>,
 }
 
 struct Worker {
@@ -397,6 +400,7 @@ impl Worker {
             || old.microphone != self.settings.microphone
             || old.separate_microphone != self.settings.separate_microphone
             || old.full_volume != self.settings.full_volume
+            || old.memory_buffer != self.settings.memory_buffer
             || old.codec != self.settings.codec;
         if capture_changed {
             // Footage in the old format cannot join the new.
@@ -472,6 +476,10 @@ impl Worker {
         self.away = 0;
         let encoder = cut::best_encoder();
         let codec = self.codec_for(encoder);
+        let memory = self
+            .settings
+            .memory_buffer
+            .then(|| Arc::new(save::Memory::default()));
         let ring = Arc::new(Ring {
             dir: dir.clone(),
             pid: game.pid,
@@ -486,17 +494,43 @@ impl Worker {
             mic_track,
             codec,
             audio_lead_us: if audio { buffer::AUDIO_LEAD_US } else { 0 },
+            memory: memory.clone(),
         });
+        let seconds = self.settings.seconds.clamp(10, 3600);
+        let stop = Arc::new(AtomicBool::new(false));
+        // The first pipe must be there when ffmpeg starts.
+        let prefix = format!("replayrack-{}-{}", std::process::id(), self.sessions);
+        let pipes = match &memory {
+            Some(memory) => match pipes::serve_ring(
+                prefix.clone(),
+                buffer::wrap(seconds),
+                memory.clone(),
+                stop.clone(),
+            ) {
+                Ok(server) => Some(server),
+                Err(e) => {
+                    self.report
+                        .error(format!("Could not create the replay buffer: {e}"));
+                    return;
+                }
+            },
+            None => None,
+        };
         let capture = Capture {
             origin_us,
             source,
             fps,
-            seconds: self.settings.seconds.clamp(10, 3600),
+            seconds,
             encoder,
             codec,
             audio,
             mic_track,
             dir: dir.clone(),
+            segments: if memory.is_some() {
+                pipes::pattern(&prefix)
+            } else {
+                buffer::SEGMENTS.into()
+            },
         };
         let log = std::fs::File::create(dir.join("ffmpeg.log")).ok();
         let mut cmd = Command::new("ffmpeg");
@@ -511,6 +545,8 @@ impl Worker {
             Ok(c) => c,
             Err(e) => {
                 self.report.error(format!("Could not start ffmpeg: {e}"));
+                stop.store(true, Ordering::Relaxed);
+                drop(pipes);
                 return;
             }
         };
@@ -519,7 +555,6 @@ impl Worker {
             let _ = unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) };
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         if let Some(stdin) = child.stdin.take() {
             let mut sources = Vec::new();
@@ -568,6 +603,7 @@ impl Worker {
             ring,
             stop,
             threads,
+            pipes,
         });
     }
 
@@ -601,6 +637,8 @@ impl Worker {
         for t in s.threads {
             let _ = t.join();
         }
+        // Its thread ends once ffmpeg is gone.
+        drop(s.pipes.take());
         if keep && !s.ring.segments().is_empty() {
             self.past.push(s.ring);
             self.prune();

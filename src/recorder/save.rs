@@ -4,11 +4,37 @@
 
 use super::buffer::{self, Segment, Stamp};
 use crate::editor::cut;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Segments kept in memory instead of files, by the names ffmpeg's list gives
+/// them (see `Settings::memory_buffer`).
+#[derive(Default)]
+pub struct Memory(Mutex<HashMap<String, Arc<Vec<u8>>>>);
+
+impl Memory {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn put(&self, name: String, bytes: Vec<u8>) {
+        if let Ok(mut m) = self.0.lock() {
+            m.insert(name, Arc::new(bytes));
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn remove(&self, name: &str) {
+        if let Ok(mut m) = self.0.lock() {
+            m.remove(name);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().ok()?.get(name).cloned()
+    }
+}
 
 /// One recording's segment ring on disk. The directory is removed when the last
 /// user lets go of it: the session, the footage kept after switching games, or a
@@ -38,6 +64,9 @@ pub struct Ring {
     /// How far ahead of the frames the audio is stamped (see
     /// [`buffer::AUDIO_LEAD_US`]), in microseconds.
     pub audio_lead_us: u64,
+    /// The segments, when kept in memory; the directory then holds only their
+    /// list.
+    pub memory: Option<Arc<Memory>>,
 }
 
 impl Ring {
@@ -45,6 +74,10 @@ impl Ring {
         let mut list = std::fs::read_to_string(self.dir.join(buffer::LIST))
             .map(|t| buffer::parse_list(&t))
             .unwrap_or_default();
+        if let Some(memory) = &self.memory {
+            // Listed a moment before the pipe's server has all of it.
+            list.retain(|s| memory.get(&s.file).is_some());
+        }
         let cut = self.cut.load(Ordering::Relaxed) as usize;
         list.truncate(list.len().saturating_sub(cut));
         list
@@ -120,7 +153,12 @@ impl SaveJob {
             }
         }
         // Newest footage first, until the length is covered.
-        let mut runs: Vec<(String, Vec<Segment>)> = Vec::new();
+        let mut runs: Vec<(Vec<String>, Vec<Segment>)> = Vec::new();
+        // Pipes serving footage kept in memory to the join, ended when dropped.
+        #[cfg(windows)]
+        let mut served = Vec::new();
+        static SAVES: AtomicU32 = AtomicU32::new(0);
+        let save = SAVES.fetch_add(1, Ordering::Relaxed);
         let mut marks: Vec<Vec<f64>> = Vec::new();
         let mut left = f64::from(self.seconds);
         for ring in self.rings.iter().rev() {
@@ -135,7 +173,23 @@ impl SaveJob {
                 .file_name()
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            runs.push((dir, picked));
+            let files = match &ring.memory {
+                #[cfg(windows)]
+                Some(memory) if !picked.is_empty() => {
+                    let chunks = picked.iter().filter_map(|s| memory.get(&s.file)).collect();
+                    let name = format!(
+                        "replayrack-{}-join-{save}-{}",
+                        std::process::id(),
+                        runs.len()
+                    );
+                    let server = super::win::pipes::serve_bytes(name.clone(), chunks)
+                        .map_err(|e| format!("Could not save the replay: {e}"))?;
+                    served.push(server);
+                    vec![super::win::pipes::path(&name)]
+                }
+                _ => buffer::run_files(&dir, &picked),
+            };
+            runs.push((files, picked));
             marks.push(ring.marks.lock().map(|m| m.clone()).unwrap_or_default());
         }
         runs.reverse();
@@ -143,10 +197,6 @@ impl SaveJob {
         if runs.iter().all(|r| r.1.is_empty()) {
             return Err("Nothing has been recorded yet".into());
         }
-        let runs: Vec<(String, &[Segment])> = runs
-            .iter()
-            .map(|(d, s)| (d.clone(), s.as_slice()))
-            .collect();
 
         let name = &newest.game;
         let game =
@@ -156,16 +206,16 @@ impl SaveJob {
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
         let tmp = cut::temp_path(&planned);
-        static SAVES: AtomicU32 = AtomicU32::new(0);
-        let list = format!("join-{}.ffconcat", SAVES.fetch_add(1, Ordering::Relaxed));
-        std::fs::write(self.cache.join(&list), buffer::concat_list(&runs))
+        let list = format!("join-{save}.ffconcat");
+        let files: Vec<Vec<String>> = runs.iter().map(|(f, _)| f.clone()).collect();
+        std::fs::write(self.cache.join(&list), buffer::concat_list(&files))
             .map_err(|e| format!("Could not save the replay: {e}"))?;
         // Bookmarks become chapters.
         let placed = buffer::place_marks(
             &runs
                 .iter()
                 .zip(&marks)
-                .map(|((_, s), m)| (*s, m.as_slice()))
+                .map(|((_, s), m)| (s.as_slice(), m.as_slice()))
                 .collect::<Vec<_>>(),
         );
         let length: f64 = runs.iter().map(|(_, s)| buffer::covered(s)).sum();
@@ -192,6 +242,8 @@ impl SaveJob {
             cmd.creation_flags(super::win::CREATE_NO_WINDOW);
         }
         let status = cmd.status();
+        #[cfg(windows)]
+        drop(served);
         let _ = std::fs::remove_file(self.cache.join(&list));
         let _ = std::fs::remove_file(self.cache.join(&meta));
         if !status.is_ok_and(|s| s.success()) || !std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)

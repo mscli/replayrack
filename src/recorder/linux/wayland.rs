@@ -8,7 +8,10 @@
 
 use super::buffer::{self, PipeCapture};
 use super::save::{wall_us, Ring};
-use super::{codec_for, portal, procs, pw, spawn_capture, Footage, Reporter, Request, Shared};
+use super::{
+    buffer_dir, clear_buffers, codec_for, portal, procs, pw, spawn_capture, Footage, Reporter,
+    Request, Shared,
+};
 use super::{Event, Hotkey, Settings, State};
 use crate::editor::cut;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -109,7 +112,7 @@ impl Worker {
     }
 
     pub fn run(mut self, commands: &Receiver<Request>, mut woken: UnixStream) {
-        let _ = std::fs::remove_dir_all(&self.cache);
+        clear_buffers(&self.cache);
         self.report.send(Event::State(State::Waiting));
         match Connection::session() {
             Ok(c) => self.conn = Some(c),
@@ -166,7 +169,7 @@ impl Worker {
             c.close();
         }
         self.shortcuts = None;
-        let _ = std::fs::remove_dir_all(&self.cache);
+        clear_buffers(&self.cache);
     }
 
     /// Whether GStreamer and its PipeWire plugin are installed (said once if
@@ -349,7 +352,8 @@ impl Worker {
             || old.game_audio != self.settings.game_audio
             || old.microphone != self.settings.microphone
             || old.separate_microphone != self.settings.separate_microphone
-            || old.codec != self.settings.codec;
+            || old.codec != self.settings.codec
+            || old.memory_buffer != self.settings.memory_buffer;
         if capture_changed {
             self.footage.past.clear();
             self.failures = 0;
@@ -415,9 +419,11 @@ impl Worker {
             .past
             .retain(|r| r.pid == pid || super::game::running(r.pid));
         self.sessions += 1;
-        let dir = self
-            .cache
-            .join(format!("{}-{}", std::process::id(), self.sessions));
+        let dir = buffer_dir(&self.cache, &self.settings).join(format!(
+            "{}-{}",
+            std::process::id(),
+            self.sessions
+        ));
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.report
                 .error(format!("Could not create the replay buffer: {e}"));
@@ -451,6 +457,7 @@ impl Worker {
             codec,
             // The audio is an ffmpeg input of its own, stamped as it arrives.
             audio_lead_us: 0,
+            memory: None,
         });
         let game_device = if desktop_audio {
             self.audio.game_device()
@@ -638,7 +645,7 @@ impl Worker {
         self.footage.save(
             current,
             self.root.clone(),
-            &self.cache,
+            &buffer_dir(&self.cache, &self.settings),
             &self.settings,
             &self.report,
         );

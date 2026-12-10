@@ -7,6 +7,7 @@ Turn it on from the replay button in the toolbar. It records the game in the for
 - **Sound.** The game's process only, as loud as it plays (`full_volume` ignores the volume mixer). The microphone can be mixed in, or recorded on a second track that the editor can leave out.
 - **Bookmarks.** Alt+F8 marks the moment. Saved replays get a chapter at each mark; the editor shows them on its track and M jumps to the next one.
 - **Saving.** Segments are joined without re-encoding, usually within a second. A crashed or closed game can still be saved until another is recorded.
+- **Buffer in memory.** Optional: the buffer stays in memory instead of being written to disk (13–40 Mbit/s while recording), using up to about 1.6 GB per game being recorded for 5 minutes. On Linux it goes to `/dev/shm`.
 - **Tray.** With the recorder on, closing the window keeps ReplayRack recording in the notification area, which shows a notification when a replay is saved in the background. Click the icon to reopen the window; choose Exit there to quit. "Start with Windows" in the replay menu starts it in the notification area at sign-in.
 
 ## Linux
@@ -92,5 +93,6 @@ hotkey = "Alt+F10"
 bookmark_hotkey = "Alt+F8"  # empty: off
 save_sound = true
 run_in_tray = true   # closing the window keeps recording
+memory_buffer = false  # keep the buffer in memory instead of on disk
 games = []           # programs that count as games in a window, such as "game.exe"
 ```

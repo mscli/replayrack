@@ -404,7 +404,7 @@ impl Worker {
 
     fn run(mut self, commands: &Receiver<Request>, mut woken: UnixStream) {
         // Rings left behind by a previous run that ended abruptly.
-        let _ = std::fs::remove_dir_all(&self.cache);
+        clear_buffers(&self.cache);
         let x = match self.connect() {
             Ok(x) => x,
             Err(e) => {
@@ -494,7 +494,7 @@ impl Worker {
         ungrab(&x, self.hotkey.take());
         ungrab(&x, self.bookmark.take());
         let _ = x.conn.flush();
-        let _ = std::fs::remove_dir_all(&self.cache);
+        clear_buffers(&self.cache);
     }
 
     /// Connects to the X display and asks for active window changes.
@@ -650,7 +650,8 @@ impl Worker {
             || old.game_audio != self.settings.game_audio
             || old.microphone != self.settings.microphone
             || old.separate_microphone != self.settings.separate_microphone
-            || old.codec != self.settings.codec;
+            || old.codec != self.settings.codec
+            || old.memory_buffer != self.settings.memory_buffer;
         if capture_changed {
             // Footage in the old format cannot join the new.
             self.footage.past.clear();
@@ -707,9 +708,11 @@ impl Worker {
             .past
             .retain(|r| r.pid == game.pid || game::running(r.pid));
         self.sessions += 1;
-        let dir = self
-            .cache
-            .join(format!("{}-{}", std::process::id(), self.sessions));
+        let dir = buffer_dir(&self.cache, &self.settings).join(format!(
+            "{}-{}",
+            std::process::id(),
+            self.sessions
+        ));
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.report
                 .error(format!("Could not create the replay buffer: {e}"));
@@ -763,6 +766,7 @@ impl Worker {
             codec,
             // The audio is an ffmpeg input of its own, stamped as it arrives.
             audio_lead_us: 0,
+            memory: None,
         });
         let capture = X11Capture {
             display: x.display.clone(),
@@ -936,10 +940,69 @@ impl Worker {
         self.footage.save(
             current,
             self.root.clone(),
-            &self.cache,
+            &buffer_dir(&self.cache, &self.settings),
             &self.settings,
             &self.report,
         );
+    }
+}
+
+/// Where recordings' segment directories go: the cache, or with
+/// `memory_buffer` a private folder in `/dev/shm`, which is kept in memory.
+fn buffer_dir(cache: &Path, settings: &Settings) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    if settings.memory_buffer {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(memory_root());
+        if let Some(dir) = memory_dir(cache) {
+            return dir;
+        }
+    }
+    cache.to_owned()
+}
+
+/// The folder in `/dev/shm` for this user's buffers.
+fn memory_root() -> PathBuf {
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::getuid() };
+    Path::new("/dev/shm").join(format!("replayrack-{uid}"))
+}
+
+/// This recorder's buffers in memory (one per cache), when the folder for them
+/// is this user's and no one else can open it.
+fn memory_dir(cache: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let root = memory_root();
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let private = std::fs::symlink_metadata(&root)
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
+    let mut hasher = std::hash::DefaultHasher::new();
+    cache.hash(&mut hasher);
+    let name = format!("{}-{:x}", std::process::id(), hasher.finish());
+    private.then(|| root.join(name))
+}
+
+/// Removes this recorder's buffers, and those in memory of runs that ended
+/// abruptly (they would hold memory until the next restart).
+fn clear_buffers(cache: &Path) {
+    let _ = std::fs::remove_dir_all(cache);
+    let Some(mine) = memory_dir(cache) else {
+        return;
+    };
+    let _ = std::fs::remove_dir_all(&mine);
+    for entry in std::fs::read_dir(memory_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.split('-').next()?.parse().ok());
+        if pid.is_some_and(|pid| !game::running(pid)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 

@@ -662,6 +662,28 @@ fn fullscreen_game_is_recorded_from_its_monitor() {
     rec.assert_no_errors();
 }
 
+/// With the buffer in memory, the segments go to `/dev/shm` instead of the
+/// cache, and replays are as from disk.
+#[test]
+#[ignore = "needs its own X display; see the module docs"]
+fn buffer_in_memory_records_and_saves() {
+    if !enabled() {
+        return;
+    }
+    let _game = Game::start(1, false);
+    let mut rec = Rec::start_with(&[], |s| s.memory_buffer = true);
+    rec.expect_recording();
+    rec.idle(13.0);
+    assert_eq!(segment_files(rec.cache.path()), 0, "segments in the cache");
+    // SAFETY: no preconditions.
+    let shm = Path::new("/dev/shm").join(format!("replayrack-{}", unsafe { libc::getuid() }));
+    assert!(segment_files(&shm) > 0, "no segments in {}", shm.display());
+    rec.save("memory").assert_clean(1, 9.0, 12.0, 0);
+    rec.assert_no_errors();
+    drop(rec);
+    assert_eq!(segment_files(&shm), 0, "segments left in memory");
+}
+
 #[test]
 #[ignore = "needs its own X display; see the module docs"]
 fn listed_game_in_a_window_is_recorded_from_its_window() {

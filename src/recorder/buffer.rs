@@ -15,6 +15,8 @@ pub const SEGMENT_SECS: u32 = 1;
 const SLACK: u32 = 20;
 /// The list of finished segments, written by ffmpeg into the buffer directory.
 pub const LIST: &str = "segments.csv";
+/// Segment files in the buffer directory.
+pub const SEGMENTS: &str = "seg%03d.ts";
 /// Sample format of the audio fed to ffmpeg through pipes.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
@@ -123,6 +125,9 @@ pub struct Capture {
     /// as two tracks.
     pub mic_track: bool,
     pub dir: PathBuf,
+    /// Where the segments go: [`SEGMENTS`] in `dir`, or named pipes that keep
+    /// them in memory (a pattern with `%03d`).
+    pub segments: String,
     /// Stream time zero as wall-clock time, in microseconds since the Unix epoch.
     /// Frames are stamped with their arrival time relative to it, and the audio
     /// stream starts at it, so the two line up however long ffmpeg takes to start.
@@ -554,12 +559,13 @@ fn linux_capture_args(
     if inputs > 1 {
         push(&mut args, &["-c:a", "aac", "-b:a", "192k"]);
     }
-    segment_args(&mut args, seconds);
+    segment_args(&mut args, seconds, SEGMENTS);
     args
 }
 
-/// Output options that write the ring of MPEG-TS segments and their list.
-fn segment_args(args: &mut Vec<OsString>, seconds: u32) {
+/// Output options that write the ring of MPEG-TS segments (named by
+/// `pattern`) and their list.
+fn segment_args(args: &mut Vec<OsString>, seconds: u32, pattern: &str) {
     let wrap = wrap(seconds).to_string();
     let segment = SEGMENT_SECS.to_string();
     push(
@@ -581,7 +587,7 @@ fn segment_args(args: &mut Vec<OsString>, seconds: u32) {
             &wrap,
             "-reset_timestamps",
             "0",
-            "seg%03d.ts",
+            pattern,
         ],
     );
 }
@@ -643,7 +649,7 @@ pub fn capture_args(c: &Capture) -> Vec<OsString> {
     if c.audio {
         push(&mut args, &["-c:a", "aac", "-b:a", "192k"]);
     }
-    segment_args(&mut args, c.seconds);
+    segment_args(&mut args, c.seconds, &c.segments);
     args
 }
 
@@ -655,20 +661,24 @@ pub fn covered(segments: &[Segment]) -> f64 {
     }
 }
 
-/// An ffconcat list of runs of segments, oldest first. Each run is one recording,
-/// given as the path of its directory relative to the list and its segments;
-/// within a run the segments are joined byte for byte, and between runs the
-/// timestamps are shifted to follow on.
-pub fn concat_list(runs: &[(String, &[Segment])]) -> String {
+/// An ffconcat list of runs of files, oldest first. Each run is one recording,
+/// given as its files' paths relative to the list (see [`run_files`]); within a
+/// run the files are joined byte for byte, and between runs the timestamps are
+/// shifted to follow on.
+pub fn concat_list(runs: &[Vec<String>]) -> String {
     let mut text = String::from("ffconcat version 1.0\n");
-    for (dir, segments) in runs.iter().filter(|r| !r.1.is_empty()) {
-        let files: Vec<String> = segments
-            .iter()
-            .map(|s| format!("{dir}/{}", s.file))
-            .collect();
+    for files in runs.iter().filter(|r| !r.is_empty()) {
         text.push_str(&format!("file 'concat:{}'\n", files.join("|")));
     }
     text
+}
+
+/// The paths of `segments` in the buffer directory `dir`, for [`concat_list`].
+pub fn run_files(dir: &str, segments: &[Segment]) -> Vec<String> {
+    segments
+        .iter()
+        .map(|s| format!("{dir}/{}", s.file))
+        .collect()
 }
 
 /// Where marks land in a replay joined from `runs` (oldest first, as given to
@@ -904,6 +914,7 @@ mod tests {
             audio,
             mic_track: false,
             dir: PathBuf::from("buf"),
+            segments: SEGMENTS.into(),
             origin_us: 7,
         }
     }
@@ -1143,7 +1154,11 @@ mod tests {
         let a = [seg(7, 0.0), seg(8, 2.0)];
         let b = [seg(0, 50.0)];
         assert_eq!(
-            concat_list(&[("r1".into(), &a), ("r2".into(), &[]), ("r3".into(), &b)]),
+            concat_list(&[
+                run_files("r1", &a),
+                run_files("r2", &[]),
+                run_files("r3", &b)
+            ]),
             "ffconcat version 1.0\n\
              file 'concat:r1/seg007.ts|r1/seg008.ts'\n\
              file 'concat:r3/seg000.ts'\n"
@@ -1271,7 +1286,7 @@ mod real {
         assert!(covered(&segments) > 2.5, "{segments:?}");
         std::fs::write(
             dir.path().join("j.ffconcat"),
-            concat_list(&[("ring".into(), &segments)]),
+            concat_list(&[run_files("ring", &segments)]),
         )
         .unwrap();
         let marks = place_marks(&[(&segments, &[0.5, 2.25])]);
@@ -1351,7 +1366,7 @@ mod real {
         let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
         std::fs::write(
             dir.path().join("j.ffconcat"),
-            concat_list(&[("ring".into(), &segments)]),
+            concat_list(&[run_files("ring", &segments)]),
         )
         .unwrap();
         let out = dir.path().join("out.mp4");
@@ -1421,7 +1436,7 @@ mod real {
         let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
         std::fs::write(
             dir.path().join("j.ffconcat"),
-            concat_list(&[("ring".into(), &segments)]),
+            concat_list(&[run_files("ring", &segments)]),
         )
         .unwrap();
         let out = dir.path().join("out.mp4");
@@ -1531,7 +1546,7 @@ mod real {
                 let segments = parse_list(&std::fs::read_to_string(ring.join(LIST)).unwrap());
                 std::fs::write(
                     dir.path().join("j.ffconcat"),
-                    concat_list(&[("ring".into(), &segments)]),
+                    concat_list(&[run_files("ring", &segments)]),
                 )
                 .unwrap();
                 let mp4 = dir.path().join("out.mp4");

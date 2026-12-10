@@ -148,7 +148,7 @@ impl Drop for Game {
 struct Rec {
     recorder: Option<Recorder>,
     root: tempfile::TempDir,
-    _cache: tempfile::TempDir,
+    cache: tempfile::TempDir,
     started: Instant,
     errors: Vec<String>,
 }
@@ -186,7 +186,7 @@ impl Rec {
         Self {
             recorder: Some(recorder),
             root,
-            _cache: cache,
+            cache,
             started: Instant::now(),
             errors: Vec::new(),
         }
@@ -534,6 +534,49 @@ fn ffmpeg_pids() -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// With the buffer in memory, no segment goes to disk, and a replay joining two
+/// recordings (before and after another window was in front) is as on disk.
+#[test]
+#[ignore = "takes over the desktop; see the module docs"]
+fn buffer_in_memory_records_and_saves() {
+    if !enabled() {
+        return;
+    }
+    let game = Game::start_with(1, false, &["--beep"]);
+    let mut rec = Rec::start_with(&[], |s| {
+        s.game_audio = true;
+        s.memory_buffer = true;
+    });
+    rec.expect_recording();
+    rec.idle(6.0);
+    let other = Game::start(7, true);
+    rec.idle(4.0);
+    game.focus();
+    rec.idle(6.0);
+    drop(other);
+    assert_eq!(
+        segment_files(rec.cache.path()),
+        0,
+        "segments written to disk"
+    );
+    rec.save("memory").assert_clean(1, 8.0, 12.0, 1);
+    rec.assert_no_errors();
+}
+
+/// Segment files under `dir`.
+fn segment_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .map(|p| match p.is_dir() {
+            true => segment_files(&p),
+            false => usize::from(p.extension().is_some_and(|e| e == "ts")),
+        })
+        .sum()
 }
 
 /// Seconds from each frame that starts a second of the game's clock to the beep

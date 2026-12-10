@@ -768,6 +768,14 @@ impl App {
                 .checkbox(&mut settings.save_sound, "Sound when saved")
                 .changed();
             changed |= ui
+                .checkbox(&mut settings.memory_buffer, "Keep the buffer in memory")
+                .on_hover_text(format!(
+                    "No video is written to disk while recording. Uses up to about {} \
+                     of memory per game being recorded at this length",
+                    memory_estimate(settings.seconds)
+                ))
+                .changed();
+            changed |= ui
                 .checkbox(&mut settings.run_in_tray, "Keep recording when closed")
                 .on_hover_text(
                     "Closing the window leaves ReplayRack in the notification area; \
@@ -1280,6 +1288,17 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The most memory a replay buffer of `seconds` takes, as text: at 40 Mbit/s,
+/// the most measured in busy scenes, with the segments kept beyond the length.
+fn memory_estimate(seconds: u32) -> String {
+    let mb = f64::from(recorder::buffer::wrap(seconds)) * 5.0;
+    if mb < 1000.0 {
+        format!("{} MB", (mb / 10.0).round() * 10.0)
+    } else {
+        format!("{:.1} GB", mb / 1000.0)
+    }
+}
+
 fn join_roots(roots: &[PathBuf]) -> String {
     roots
         .iter()
@@ -1376,6 +1395,12 @@ mod tests {
             vec![PathBuf::from("a"), PathBuf::from("b c")]
         );
         assert!(parse_roots("  ").is_empty());
+    }
+
+    #[test]
+    fn memory_estimates() {
+        assert_eq!(memory_estimate(30), "250 MB");
+        assert_eq!(memory_estimate(300), "1.6 GB");
     }
 
     #[test]

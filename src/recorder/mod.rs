@@ -62,6 +62,9 @@ pub struct Settings {
     pub games: Vec<String>,
     /// Closing the window keeps ReplayRack recording in the tray, where Exit quits.
     pub run_in_tray: bool,
+    /// Keeps the replay buffer in memory instead of on disk: no video is written
+    /// while recording, at the cost of the buffer's size in memory.
+    pub memory_buffer: bool,
 }
 
 impl Default for Settings {
@@ -80,6 +83,7 @@ impl Default for Settings {
             save_sound: true,
             games: Vec::new(),
             run_in_tray: true,
+            memory_buffer: false,
         }
     }
 }
