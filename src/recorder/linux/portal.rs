@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{message::Type, MatchRule};
@@ -116,6 +117,8 @@ pub struct ScreenCast {
     pub node: u32,
     /// Its size in pixels, when the portal says.
     pub size: Option<(i32, i32)>,
+    /// Closed by us: the watch ends without telling.
+    closed: Arc<AtomicBool>,
 }
 
 impl ScreenCast {
@@ -174,6 +177,7 @@ impl ScreenCast {
             session,
             node,
             size,
+            closed: Arc::default(),
         })
     }
 
@@ -207,11 +211,14 @@ impl ScreenCast {
         let Ok(mut messages) = MessageIterator::for_match_rule(rule, &self.conn, None) else {
             return;
         };
+        let ours = self.closed.clone();
         let _ = std::thread::Builder::new()
             .name("screencast-watch".into())
             .spawn(move || {
                 if let Some(Ok(_)) = messages.next() {
-                    closed();
+                    if !ours.load(Ordering::Relaxed) {
+                        closed();
+                    }
                 }
             });
     }
@@ -219,6 +226,18 @@ impl ScreenCast {
     pub fn close(&self) {
         if let Ok(proxy) = Proxy::new(&self.conn, DESTINATION, self.session.as_ref(), SESSION) {
             let _ = proxy.call_noreply("Close", &());
+        }
+        // The portal says nothing when we close: the watch is woken by a
+        // `Closed` of our own, to us only.
+        self.closed.store(true, Ordering::Relaxed);
+        if let Some(me) = self.conn.unique_name() {
+            let _ = self.conn.emit_signal(
+                Some(me.to_owned()),
+                self.session.as_ref(),
+                SESSION,
+                "Closed",
+                &HashMap::<&str, Value<'_>>::new(),
+            );
         }
     }
 }

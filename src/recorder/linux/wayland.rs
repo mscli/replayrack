@@ -27,6 +27,13 @@ use zbus::blocking::Connection;
 const RETRIES: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const STABLE: Duration = Duration::from_secs(60);
+/// A recording with no footage after this long has a screen stream that sends
+/// no picture (it sometimes stalls as it starts): it starts again.
+/// Well above a slow but healthy start, as each restart asks the portal again.
+const STALL: Duration = Duration::from_secs(8);
+/// Quiet restarts of a stalled stream in a row. A screen that never changes may
+/// send no picture either, so after these it waits without asking again.
+const STALL_RESTARTS: u32 = 2;
 const TICK: Duration = Duration::from_secs(1);
 /// Footage of the screen before any game is seen.
 const DESKTOP: &str = "Desktop";
@@ -59,6 +66,8 @@ pub struct Worker {
     /// Captures that failed in a row, and when to try again.
     failures: u32,
     retry: Option<Instant>,
+    /// Stalled streams restarted in a row (see [`STALL`]).
+    stalls: u32,
     codec_warned: bool,
     sessions: u32,
     /// The tools the capture needs are missing (said once).
@@ -91,6 +100,7 @@ impl Worker {
             monitor: None,
             failures: 0,
             retry: None,
+            stalls: 0,
             codec_warned: false,
             sessions: 0,
             tools_missing: false,
@@ -238,6 +248,7 @@ impl Worker {
     fn closed(&mut self) {
         self.stop_session(true);
         self.cast = None;
+        self.stalls = 0;
         self.report.send(Event::State(State::Waiting));
         self.open_screen();
         self.check();
@@ -343,6 +354,7 @@ impl Worker {
             self.footage.past.clear();
             self.failures = 0;
             self.retry = None;
+            self.stalls = 0;
             if let Some(game) = self.session.as_ref().map(|s| s.game.clone()) {
                 self.stop_session(false);
                 self.start_session(game);
@@ -370,7 +382,10 @@ impl Worker {
             .map(|s| s.game.as_ref().map(|g| g.pid));
         match (&self.session, &game) {
             // A game started: its own footage.
-            (Some(_), Some(g)) if current != Some(Some(g.pid)) => self.start_session(game),
+            (Some(_), Some(g)) if current != Some(Some(g.pid)) => {
+                self.stalls = 0;
+                self.start_session(game);
+            }
             (Some(_), _) => {}
             (None, _) => {
                 if self.retry.is_none_or(|r| Instant::now() >= r) && self.failures < RETRIES {
@@ -604,6 +619,12 @@ impl Worker {
                 if self.failures <= 1 {
                     self.start_session(game);
                 }
+            } else if !s.ring.segments().is_empty() {
+                self.stalls = 0;
+            } else if s.started.elapsed() > STALL && self.stalls < STALL_RESTARTS {
+                self.stalls += 1;
+                let game = s.game.clone();
+                self.start_session(game);
             }
         }
         for m in self.audio.tick() {

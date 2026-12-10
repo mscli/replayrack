@@ -170,11 +170,71 @@ impl Drop for Game {
     }
 }
 
+/// The last lines of each capture log under `dir`, the files there, and the
+/// state of the sound server, to tell why a test failed.
+fn logs(dir: &Path) -> String {
+    let mut out = String::new();
+    for cmd in [
+        "pactl list short sinks",
+        "pactl list short sources",
+        "pactl list short source-outputs",
+        "pw-link -l",
+        "ps -eo pid,stat,etime,args --forest",
+    ] {
+        let mut parts = cmd.split(' ');
+        let run = Command::new(parts.next().unwrap()).args(parts).output();
+        out.push_str(&format!("--- {cmd}\n"));
+        if let Ok(o) = run {
+            out.push_str(&String::from_utf8_lossy(&o.stdout));
+        }
+    }
+    out.push_str(&files(dir));
+    out
+}
+
+/// Segment files under `dir`.
+fn segment_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .map(|p| match p.is_dir() {
+            true => segment_files(&p),
+            false => usize::from(p.extension().is_some_and(|e| e == "ts")),
+        })
+        .sum()
+}
+
+fn files(dir: &Path) -> String {
+    let mut out = String::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push_str(&format!("{} {size}\n", path.display()));
+        if path.is_dir() {
+            out.push_str(&files(&path));
+        } else if path.extension().is_some_and(|e| e == "log") {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            out.push_str(&format!("--- {}\n", path.display()));
+            for line in &lines[lines.len().saturating_sub(30)..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// The recorder under test, with its own library and buffer folders.
 struct Rec {
     recorder: Option<Recorder>,
     root: tempfile::TempDir,
-    _cache: tempfile::TempDir,
+    cache: tempfile::TempDir,
     started: Instant,
     errors: Vec<String>,
     /// Events polled but not yet looked at.
@@ -213,7 +273,7 @@ impl Rec {
         Self {
             recorder: Some(recorder),
             root,
-            _cache: cache,
+            cache,
             started: Instant::now(),
             errors: Vec::new(),
             pending: std::collections::VecDeque::new(),
@@ -255,6 +315,14 @@ impl Rec {
         self.wait_for(Duration::from_secs_f64(secs), |_| false);
     }
 
+    /// Waits until the buffer holds `segments` segments (at most 40 s).
+    fn idle_until_footage(&mut self, segments: usize) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while segment_files(self.cache.path()) < segments && Instant::now() < deadline {
+            self.idle(1.0);
+        }
+    }
+
     fn expect_recording(&mut self) {
         let found = self.wait_for(Duration::from_secs(15), |e| {
             matches!(e, Event::State(State::Recording { .. }))
@@ -285,7 +353,11 @@ impl Rec {
     fn saved(&mut self, name: &str) -> PathBuf {
         let saved = self.wait_for(Duration::from_secs(20), |e| matches!(e, Event::Saved(_)));
         let Some(Event::Saved(path)) = saved else {
-            panic!("no replay saved; errors: {:?}", self.errors);
+            panic!(
+                "no replay saved; errors: {:?}\n{}",
+                self.errors,
+                logs(self.cache.path())
+            );
         };
         assert!(
             path.starts_with(self.root.path()),
@@ -1028,7 +1100,8 @@ fn wayland_sound_tracks_through_pipewire() {
         "the game's sound is not taken from the recording's sink: {}",
         ffmpeg.1
     );
-    rec.idle(5.0);
+    // A stalled screen stream starts again (see `STALL`): wait for footage.
+    rec.idle_until_footage(5);
     let path = rec.save_file("wayland-sound");
     let tracks = probe(&path, "a", "stream_tags=handler_name");
     assert_eq!(tracks, ["Game", "Microphone"]);
